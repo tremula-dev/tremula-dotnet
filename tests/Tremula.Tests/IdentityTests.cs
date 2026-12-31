@@ -200,11 +200,6 @@ public sealed class IdentityTests : IAsyncLifetime
         var rollBack = new TremulaRequest("plugin.attach", value: "done", opts: new Dictionary<string, object?> { ["former"] = true });
         var set = new TremulaRequest("set", "a", 1L);
         const FakeServer.Failure tryAgain = FakeServer.Failure.TryAgain;
-        void Fail(params FakeServer.Failure?[] failures)
-        {
-            foreach (var failure in failures) _server.Failures.Enqueue(failure);
-        }
-        string[] TakeOps() => _server.Take().Select(request => (string)request[0]!).ToArray();
 
         foreach (var failure in Enum.GetValues<FakeServer.Failure>())
         {
@@ -221,11 +216,14 @@ public sealed class IdentityTests : IAsyncLifetime
         {
             Fail(tryAgain, other);
             await Assert.ThrowsAsync<TremulaClientException>(() => _cluster.PipelineAsync([rollBack, set]));
-            Assert.Equal(["plugin.attach", "set"], TakeOps());
+            Assert.Equal(other is null ? ["plugin.attach", "set"] : ["plugin.attach", "set", "set"], TakeOps());
             Fail(other, tryAgain);
             await Assert.ThrowsAsync<TremulaClientException>(() => _cluster.PipelineAsync([set, rollBack]));
-            Assert.Equal(["set", "plugin.attach"], TakeOps());
+            Assert.Equal(other is null ? ["set", "plugin.attach"] : ["set", "plugin.attach", "set"], TakeOps());
         }
+        Fail(FakeServer.Failure.Disconnect);
+        await Assert.ThrowsAnyAsync<IOException>(() => _cluster.PipelineAsync([rollBack, set]));
+        Assert.Equal(["plugin.attach"], TakeOps());
 
         // It wasn't sent the first time.
         Fail(tryAgain);
@@ -233,6 +231,36 @@ public sealed class IdentityTests : IAsyncLifetime
         Assert.Equal("done", results[^1]);
         Assert.Single(TakeOps(), "plugin.attach");
     }
+
+    /// <summary>Otherwise, an earlier change could undo a later one.</summary>
+    [Fact]
+    public async Task APipelineRepeatsNoChangeOfPlugins()
+    {
+        const FakeServer.Failure tryAgain = FakeServer.Failure.TryAgain;
+        var rollBack = new TremulaRequest("plugin.attach", opts: new Dictionary<string, object?> { ["former"] = true });
+        var set = new TremulaRequest("set", "a", 1L);
+        foreach (string op in new[] { "plugin.attach", "plugin.detach", "plugin.prune" })
+        {
+            Fail(tryAgain, null, tryAgain);
+            await Assert.ThrowsAsync<TremulaClientException>(() => _cluster.PipelineAsync([new(op), rollBack, set]));
+            Assert.Equal([op, "plugin.attach", "set", "set"], TakeOps());
+
+            Fail(null, null, tryAgain);
+            await _cluster.PipelineAsync([new(op), rollBack, set]);
+            Assert.Equal([op, "plugin.attach", "set", "set"], TakeOps());
+
+            Fail(FakeServer.Failure.Disconnect);
+            await Assert.ThrowsAnyAsync<IOException>(() => _cluster.PipelineAsync([new(op), set]));
+            Assert.Equal([op], TakeOps());
+        }
+    }
+
+    private void Fail(params FakeServer.Failure?[] failures)
+    {
+        foreach (var failure in failures) _server.Failures.Enqueue(failure);
+    }
+
+    private string[] TakeOps() => _server.Take().Select(request => (string)request[0]!).ToArray();
 
     [Fact]
     public async Task NothingConnectsAgainAfterClose()

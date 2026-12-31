@@ -427,6 +427,8 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         {
             var remaining = Enumerable.Range(0, requests.Count).ToList();
             Exception? finalError = null;
+            // What the server has answered to a request that changes plugins, and that isn't repeated.
+            Exception? refused = null;
             await RepeatUntilDoneAsync(async () =>
             {
                 var curSnap = _snapshot;
@@ -442,15 +444,16 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                         curSlots[i] = SlotOf(requests[i], curSnap.Router);
                 }
 
-                (var failed, var tempError, finalError) = await RunGroupsAsync(curSnap, identified, curSlots, remaining, results, ct).ConfigureAwait(false);
+                (var failed, var tempError, finalError, var newlyRefused) = await RunGroupsAsync(curSnap, identified, curSlots, remaining, results, ct).ConfigureAwait(false);
                 remaining = failed;
+                refused ??= newlyRefused;
                 if (finalError is null && tempError is not null)
                     throw tempError;
             }, ct).ConfigureAwait(false);
 
             // Thrown here because it can look temporary, but must not be repeated.
-            if (finalError is not null)
-                ExceptionDispatchInfo.Throw(finalError);
+            if ((finalError ?? refused) is { } error)
+                ExceptionDispatchInfo.Throw(error);
             return results;
         }
         finally
@@ -521,7 +524,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         }
     }
 
-    private async Task<(List<int> Failed, Exception? TempError, Exception? FinalError)> RunGroupsAsync(
+    private async Task<(List<int> Failed, Exception? TempError, Exception? FinalError, Exception? Refused)> RunGroupsAsync(
         TopologySnapshot snap,
         TremulaRequest[] requests,
         int?[] slots,
@@ -533,6 +536,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         var failed = new List<int>();
         Exception? temporary = null;
         Exception? finalError = null;
+        Exception? refused = null;
 
         var tasks = groups.Select(async kv => (
             Indices: kv.Value,
@@ -540,24 +544,36 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
 
         foreach (var (group, outcomes) in await Task.WhenAll(tasks).ConfigureAwait(false))
         {
-            var error = FirstError(outcomes);
-            var groupFinal = error is not null && !IsTemporaryError(error) ? error : null;
+            var first = FirstError(outcomes);
+            var groupFinal = first is not null && !IsTemporaryError(first) ? first : null;
+            Exception? groupTemporary = null;
+            var toRepeat = new List<int>();
             for (int i = 0; i < group.Count; i++)
             {
-                var request = requests[group[i]];
-                var outcome = outcomes[i];
-                if (error is null || (outcome.Error is null && RollsBack(request)))
-                    results[group[i]] = outcome.Value;
-                else if (outcome.Error is null || CanRepeat(request, outcome.Error))
-                    failed.Add(group[i]); // What was answered is repeated, too, so that the order within a slot stays the same.
-                else
-                    groupFinal ??= outcome.Error;
+                var (value, error) = outcomes[i];
+                results[group[i]] = value;
+                if (ChangesPlugins(requests[group[i]]) && error is not NotSentException)
+                {
+                    if (error is TremulaClientException)
+                        refused ??= error; // That is its answer, but the others can go on.
+                    else
+                        groupFinal ??= error;
+                    continue;
+                }
+                // What was answered is repeated, too, so that the order within a slot stays the same.
+                toRepeat.Add(group[i]);
+                groupTemporary ??= error;
             }
 
-            if (groupFinal is null)
-                temporary = error ?? temporary;
-            else
+            if (groupFinal is not null)
+            {
                 finalError ??= groupFinal;
+            }
+            else if (groupTemporary is not null)
+            {
+                temporary = groupTemporary;
+                failed.AddRange(toRepeat);
+            }
         }
 
         long now = Environment.TickCount64;
@@ -568,7 +584,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         }
 
         failed.Sort();
-        return (failed, temporary, finalError);
+        return (failed, temporary, finalError, refused);
     }
 
     private Dictionary<TremulaNodeInfo, List<int>> GroupByTarget(
@@ -1028,6 +1044,13 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
     /// </summary>
     private static bool CanRepeat(TremulaRequest request, Exception error) =>
         error is NotSentException || !RollsBack(request);
+
+    /// <summary>
+    /// In a pipeline, these are never repeated if they may have been sent: another change of the same plugin can follow, which
+    /// an earlier one must not undo.
+    /// </summary>
+    private static bool ChangesPlugins(TremulaRequest request) =>
+        request.Op is "plugin.attach" or "plugin.detach" or "plugin.prune";
 
     private static bool RollsBack(TremulaRequest request) =>
         request.Op == "plugin.attach" &&
