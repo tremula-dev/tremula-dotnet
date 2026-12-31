@@ -262,6 +262,49 @@ public sealed class IdentityTests : IAsyncLifetime
 
     private string[] TakeOps() => _server.Take().Select(request => (string)request[0]!).ToArray();
 
+    /// <summary>It is closed while its second attempt is encoded.</summary>
+    [Theory]
+    [InlineData("get")]
+    [InlineData("set")]
+    [InlineData("pipeline")]
+    public async Task OnlyWhatCertainlyWasNotSentClaimsThat(string op)
+    {
+        bool isArmed = false;
+        _server.Hooks.Enqueue(() => Volatile.Write(ref isArmed, true));
+        Fail(FakeServer.Failure.TryAgain);
+        var value = new HookedCollection(() =>
+        {
+            if (Volatile.Read(ref isArmed)) _cluster.Dispose();
+        });
+        var request = new TremulaRequest(op == "get" ? "get" : "set", "a", value);
+        var error = await Assert.ThrowsAsync<IOException>(() => op == "pipeline" ? _cluster.PipelineAsync([request]) : _cluster.CallAsync(request));
+        Assert.IsType<NotSentException>(error.InnerException);
+        await Assert.ThrowsAsync<NotSentException>(() => _cluster.CallAsync(request));
+        await Assert.ThrowsAsync<NotSentException>(() => _cluster.PipelineAsync([request]));
+    }
+
+    [Fact]
+    public async Task WhatWasSentToAnotherNodeCountsToo()
+    {
+        using var other = new FakeServer();
+        _server.Nodes = other.Nodes = [_server, other];
+        await using var two = await TremulaClusterClient.ConnectAsync("127.0.0.1", _server.Port);
+        TremulaRequest here = new("get", KeyOf(two, 0)), there = new("get", KeyOf(two, 1));
+        await two.PipelineAsync([here, there]);
+        _server.Take();
+        var value = new HookedCollection(() =>
+        {
+            while (_server.IsEmpty) Thread.Sleep(1);
+            two.Dispose();
+        });
+        var error = await Assert.ThrowsAsync<IOException>(() => two.PipelineAsync([here, new("set", there.Path, value)]));
+        Assert.IsType<NotSentException>(error.InnerException);
+        await Assert.ThrowsAsync<NotSentException>(() => two.PipelineAsync([here, there]));
+    }
+
+    private static string KeyOf(TremulaClusterClient client, int node) =>
+        Enumerable.Range(0, 100).Select(i => $"k{i}").First(key => client.Router.SlotForPath(key) % 2 == node);
+
     [Fact]
     public async Task NothingConnectsAgainAfterClose()
     {
@@ -294,8 +337,7 @@ public sealed class IdentityTests : IAsyncLifetime
         using var other = new FakeServer();
         _server.Nodes = other.Nodes = [_server, other];
         await using var two = await TremulaClusterClient.ConnectAsync("127.0.0.1", _server.Port);
-        string KeyOf(int node) => Enumerable.Range(0, 100).Select(i => $"k{i}").First(key => two.Router.SlotForPath(key) % 2 == node);
-        string here = KeyOf(0), there = KeyOf(1);
+        string here = KeyOf(two, 0), there = KeyOf(two, 1);
         await two.PipelineAsync([new("get", here), new("get", there)]);
         _server.Take();
 

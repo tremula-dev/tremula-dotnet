@@ -385,6 +385,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
             return await ExecuteWriteAsync(request, ct).ConfigureAwait(false);
 
         int attempts = 0;
+        bool isSent = false;
         while (true)
         {
             attempts++;
@@ -395,11 +396,14 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                 var node = SelectTarget(snap, request, slot, isWrite: false);
                 return await SendToAsync(node, c => c.CallAsync(request, ct: ct), ct).ConfigureAwait(false);
             }
-            catch (TremulaClientException ex) when (ex.Code == "TRYAGAIN" && attempts < ReadAttempts && !_closed && CanRepeat(request, ex))
+            catch (Exception ex) when (IsTemporaryError(ex))
             {
-            }
-            catch (Exception ex) when (IsTransientIoError(ex) && attempts < ReadAttempts && !_closed && CanRepeat(request, ex))
-            {
+                isSent |= ex is not NotSentException;
+                if (attempts >= ReadAttempts || _closed || !CanRepeat(request, ex))
+                {
+                    ThrowIfSentBefore(ex, isSent);
+                    throw;
+                }
             }
 
             await TryElsewhereAsync(attempts, ct).ConfigureAwait(false);
@@ -444,11 +448,14 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                         curSlots[i] = SlotOf(requests[i], curSnap.Router);
                 }
 
-                (var failed, var tempError, finalError, var newlyRefused) = await RunGroupsAsync(curSnap, identified, curSlots, remaining, results, ct).ConfigureAwait(false);
+                (var failed, var tempError, finalError, var newlyRefused, bool isSent) = await RunGroupsAsync(curSnap, identified, curSlots, remaining, results, ct).ConfigureAwait(false);
                 remaining = failed;
                 refused ??= newlyRefused;
                 if (finalError is null && tempError is not null)
+                {
+                    ThrowIfSentBefore(tempError, isSent);
                     throw tempError;
+                }
             }, ct).ConfigureAwait(false);
 
             // Thrown here because it can look temporary, but must not be repeated.
@@ -524,7 +531,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         }
     }
 
-    private async Task<(List<int> Failed, Exception? TempError, Exception? FinalError, Exception? Refused)> RunGroupsAsync(
+    private async Task<(List<int> Failed, Exception? TempError, Exception? FinalError, Exception? Refused, bool IsSent)> RunGroupsAsync(
         TopologySnapshot snap,
         TremulaRequest[] requests,
         int?[] slots,
@@ -537,6 +544,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         Exception? temporary = null;
         Exception? finalError = null;
         Exception? refused = null;
+        bool isSent = false;
 
         var tasks = groups.Select(async kv => (
             Indices: kv.Value,
@@ -565,6 +573,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                 groupTemporary ??= error;
             }
 
+            isSent |= outcomes.Exists(outcome => outcome.Error is not NotSentException);
             if (groupFinal is not null)
             {
                 finalError ??= groupFinal;
@@ -584,7 +593,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         }
 
         failed.Sort();
-        return (failed, temporary, finalError, refused);
+        return (failed, temporary, finalError, refused, isSent);
     }
 
     private Dictionary<TremulaNodeInfo, List<int>> GroupByTarget(
@@ -682,12 +691,23 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         }
     }
 
+    /// <summary>
+    /// A <see cref="NotSentException"/> only gets out if certainly nothing was sent, not even by another attempt or to another
+    /// node.
+    /// </summary>
+    private static void ThrowIfSentBefore(Exception error, bool isSent)
+    {
+        if (isSent && error is NotSentException)
+            throw new IOException($"Something may have been sent before: {error.Message}", error);
+    }
+
     private async Task RepeatUntilDoneAsync(Func<Task> action, CancellationToken ct)
     {
         long? deadline = _writeTimeout.HasValue
             ? Environment.TickCount64 + (long)_writeTimeout.Value.TotalMilliseconds
             : null;
         int attempts = 0;
+        bool isSent = false;
 
         while (true)
         {
@@ -699,8 +719,12 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
             }
             catch (Exception ex) when (IsTemporaryError(ex))
             {
+                isSent |= ex is not NotSentException;
                 if (_closed || ct.IsCancellationRequested || (deadline.HasValue && Environment.TickCount64 > deadline.Value))
+                {
+                    ThrowIfSentBefore(ex, isSent);
                     throw;
+                }
             }
 
             await TryElsewhereAsync(attempts, ct).ConfigureAwait(false);

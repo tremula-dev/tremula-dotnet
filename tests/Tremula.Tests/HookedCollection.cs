@@ -1,17 +1,16 @@
 namespace Tremula.Tests;
 
-/// <summary>An empty list that does something when it is encoded for the first time.</summary>
+/// <summary>An empty list that does something when it is encoded.</summary>
 internal sealed class HookedCollection(Action hook) : System.Collections.ICollection
 {
-    private int _isEncoded;
-
-    public bool IsEncoded => _isEncoded != 0;
+    public bool IsEncoded { get; private set; }
 
     public int Count
     {
         get
         {
-            if (Interlocked.Exchange(ref _isEncoded, 1) == 0) hook();
+            IsEncoded = true;
+            hook();
             return 0;
         }
     }
