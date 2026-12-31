@@ -449,8 +449,20 @@ public sealed class TremulaClient : IAsyncDisposable, IDisposable
     public Task<object?> GetAsync(string path, string? consistency = null, CancellationToken ct = default) =>
         CallAsync("get", path: path, opts: BuildOpts(consistency: consistency), ct: ct);
 
+    public async Task<T?> GetAsync<T>(string path, string? consistency = null, CancellationToken ct = default)
+    {
+        var raw = await GetAsync(path, consistency, ct).ConfigureAwait(false);
+        return raw is null ? default : TremulaMapper.FromValue<T>(raw);
+    }
+
     public Task<object?> GetAsync(byte[] planBytes, IList<object?>? @params = null, string? consistency = null, CancellationToken ct = default) =>
         CallAsync("get", planBytes, opts: BuildOpts(consistency: consistency), @params: @params, ct: ct);
+
+    public async Task<T?> GetAsync<T>(byte[] planBytes, IList<object?>? @params = null, string? consistency = null, CancellationToken ct = default)
+    {
+        var raw = await GetAsync(planBytes, @params, consistency, ct).ConfigureAwait(false);
+        return raw is null ? default : TremulaMapper.FromValue<T>(raw);
+    }
 
     public async Task<Dictionary<string, object?>?> GetMetaAsync(string path, string? consistency = null, CancellationToken ct = default)
     {
@@ -495,6 +507,37 @@ public sealed class TremulaClient : IAsyncDisposable, IDisposable
         return ExpectBool(await CallAsync("set", planBytes, value: value, opts: opts, @params: @params, ct: ct).ConfigureAwait(false), "set");
     }
 
+    public Task<bool> SetObjectAsync<T>(
+        string path,
+        T value,
+        long? ttlMs = null,
+        long? ttlS = null,
+        long? idleTtlMs = null,
+        DateTimeOffset? expiresAt = null,
+        bool nx = false,
+        bool xx = false,
+        bool keepTtl = false,
+        long? ifVersion = null,
+        string? consistency = null,
+        CancellationToken ct = default) =>
+        SetAsync(path, TremulaMapper.ToValue(value), ttlMs, ttlS, idleTtlMs, expiresAt, nx, xx, keepTtl, ifVersion, consistency, ct);
+
+    public Task<bool> SetObjectAsync<T>(
+        byte[] planBytes,
+        T value,
+        IList<object?>? @params = null,
+        long? ttlMs = null,
+        long? ttlS = null,
+        long? idleTtlMs = null,
+        DateTimeOffset? expiresAt = null,
+        bool nx = false,
+        bool xx = false,
+        bool keepTtl = false,
+        long? ifVersion = null,
+        string? consistency = null,
+        CancellationToken ct = default) =>
+        SetAsync(planBytes, TremulaMapper.ToValue(value), @params, ttlMs, ttlS, idleTtlMs, expiresAt, nx, xx, keepTtl, ifVersion, consistency, ct);
+
     public async Task<bool> MergeAsync(
         string path,
         object? value,
@@ -507,6 +550,16 @@ public sealed class TremulaClient : IAsyncDisposable, IDisposable
         var opts = BuildOpts(ttlMs: ttlMs, ttlS: ttlS, expiresAt: expiresAt, consistency: consistency);
         return ExpectBool(await CallAsync("merge", path: path, value: value, opts: opts, ct: ct).ConfigureAwait(false), "merge");
     }
+
+    public Task<bool> MergeObjectAsync<T>(
+        string path,
+        T value,
+        long? ttlMs = null,
+        long? ttlS = null,
+        DateTimeOffset? expiresAt = null,
+        string? consistency = null,
+        CancellationToken ct = default) =>
+        MergeAsync(path, TremulaMapper.ToValue(value), ttlMs, ttlS, expiresAt, consistency, ct);
 
     public async Task<long> DelAsync(string path, string? consistency = null, CancellationToken ct = default) =>
         ExpectLong(await CallAsync("del", path: path, opts: BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "del");

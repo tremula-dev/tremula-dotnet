@@ -81,6 +81,17 @@ public sealed class TremulaProtocolException : TremulaException
 }
 
 /// <summary>
+/// Raised when mapping between .NET objects and Tremula CBOR values fails.
+/// </summary>
+public sealed class TremulaMappingException : TremulaException
+{
+    public TremulaMappingException(string message, Exception? innerException = null)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
 /// Raised if a request could not be sent because the connection was already closed,
 /// guaranteeing it had no effect on the server.
 /// </summary>

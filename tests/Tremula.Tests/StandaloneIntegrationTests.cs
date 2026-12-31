@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json.Serialization;
 using Xunit;
 
 namespace Tremula.Tests;
@@ -380,6 +381,86 @@ public sealed class StandaloneIntegrationTests
             // Auto-authenticating ConnectAsync with token succeeds immediately
             await using var authed = await TremulaClient.ConnectAsync("127.0.0.1", port, token: "secret");
             Assert.Equal(1L, await authed.GetAsync("auth.ok"));
+        }
+        finally
+        {
+            TestServerHelper.StopProcess(server);
+        }
+    }
+
+    public enum SessionStatus
+    {
+        Active,
+        Expired,
+    }
+
+    public sealed record CartItem(
+        [property: JsonPropertyName("sku")] string Sku,
+        [property: JsonPropertyName("qty")] int Qty,
+        [property: JsonPropertyName("price")] decimal Price);
+
+    public sealed record Session(
+        [property: JsonPropertyName("user_id")] string UserId,
+        [property: JsonPropertyName("views")] long Views,
+        [property: JsonPropertyName("cart")] List<CartItem> Cart,
+        [property: JsonPropertyName("tags")] HashSet<string> Tags,
+        [property: JsonPropertyName("status")] SessionStatus Status,
+        [property: JsonPropertyName("created_at")] DateTimeOffset CreatedAt,
+        [property: JsonPropertyName("token")] byte[] Token,
+        [property: JsonPropertyName("note")] string? Note = null);
+
+    public sealed record SessionPatch(
+        [property: JsonPropertyName("note")] string Note);
+
+    [Fact]
+    public async Task ObjectMapping_SetSurgicalIncrMergeAndHydrate()
+    {
+        var bin = TestServerHelper.ResolveBinary();
+        if (bin is null) return;
+
+        int port = TestServerHelper.GetFreePort();
+        Process? server = null;
+        try
+        {
+            server = TestServerHelper.StartServer(bin, $"--host=127.0.0.1 --port={port} --workers=2 --allow-unauthenticated");
+            await TestServerHelper.WaitForPortAsync(port, TimeSpan.FromSeconds(10));
+
+            await using var client = await TremulaClient.ConnectAsync("127.0.0.1", port);
+
+            var created = new DateTimeOffset(2026, 7, 4, 12, 0, 0, TimeSpan.Zero);
+            var session = new Session(
+                UserId: "alice",
+                Views: 0,
+                Cart: [new CartItem("BOOK-1", 2, 14.50m), new CartItem("PEN-9", 5, 1.25m)],
+                Tags: ["pro", "early-access"],
+                Status: SessionStatus.Active,
+                CreatedAt: created,
+                Token: [1, 2, 3, 4]);
+
+            Assert.True(await client.SetObjectAsync("sessions.s1", session));
+
+            // Surgically increment a nested counter field in-place
+            Assert.Equal(1L, await client.IncrAsync("sessions.s1.views"));
+
+            // Merge a typed patch object
+            Assert.True(await client.MergeObjectAsync("sessions.s1", new SessionPatch("upgraded")));
+
+            // Hydrate full typed record back
+            var hydrated = await client.GetAsync<Session>("sessions.s1");
+            Assert.NotNull(hydrated);
+            Assert.Equal("alice", hydrated!.UserId);
+            Assert.Equal(1L, hydrated.Views);
+            Assert.Equal(2, hydrated.Cart.Count);
+            Assert.Equal(new CartItem("BOOK-1", 2, 14.50m), hydrated.Cart[0]);
+            Assert.Equal(new CartItem("PEN-9", 5, 1.25m), hydrated.Cart[1]);
+            Assert.True(hydrated.Tags.SetEquals(["pro", "early-access"]));
+            Assert.Equal(SessionStatus.Active, hydrated.Status);
+            Assert.Equal(created, hydrated.CreatedAt);
+            Assert.Equal(new byte[] { 1, 2, 3, 4 }, hydrated.Token);
+            Assert.Equal("upgraded", hydrated.Note);
+
+            // Missing path returns null
+            Assert.Null(await client.GetAsync<Session>("sessions.missing"));
         }
         finally
         {

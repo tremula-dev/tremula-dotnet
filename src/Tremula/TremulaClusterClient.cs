@@ -446,14 +446,14 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
     public Task<object?> PingAsync(string? message = null, CancellationToken ct = default) =>
         CallAsync("ping", value: message, ct: ct);
 
-    public async Task<Dictionary<string, object?>> ClusterTopologyAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("cluster.topology", ct: ct).ConfigureAwait(false), "cluster.topology");
+    public async Task<Dictionary<string, object?>> InfoAsync(CancellationToken ct = default) =>
+        TremulaClient.ExpectMap(await CallAsync("info", ct: ct).ConfigureAwait(false), "info");
 
-    public async Task<Dictionary<string, object?>> ClusterDrainAsync(string? node = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("cluster.drain", value: node, ct: ct).ConfigureAwait(false), "cluster.drain");
+    public async Task<Dictionary<string, object?>> MetricsAsync(CancellationToken ct = default) =>
+        TremulaClient.ExpectMap(await CallAsync("metrics", ct: ct).ConfigureAwait(false), "metrics");
 
-    public async Task<Dictionary<string, object?>> ClusterUpgradeAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("cluster.upgrade", ct: ct).ConfigureAwait(false), "cluster.upgrade");
+    public async Task<long> DbSizeAsync(CancellationToken ct = default) =>
+        TremulaClient.ExpectLong(await CallAsync("dbsize", ct: ct).ConfigureAwait(false), "dbsize");
 
     public async Task<bool> FlushAsync(CancellationToken ct = default) =>
         TremulaClient.ExpectBool(await CallAsync("flush", ct: ct).ConfigureAwait(false), "flush");
@@ -464,8 +464,50 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
         return TremulaClient.ExpectLong(await CallAsync("save", opts: opts, ct: ct).ConfigureAwait(false), "save");
     }
 
+    public async Task<long?> MemoryUsageAsync(string path, CancellationToken ct = default)
+    {
+        var res = await CallAsync("memory.usage", path, ct: ct).ConfigureAwait(false);
+        return res is null ? null : TremulaClient.ExpectLong(res, "memory.usage");
+    }
+
+    public async Task<Dictionary<string, object?>> MemoryStatsAsync(CancellationToken ct = default) =>
+        TremulaClient.ExpectMap(await CallAsync("memory.stats", ct: ct).ConfigureAwait(false), "memory.stats");
+
+    public async Task<List<object?>> MemoryTopAsync(long limit = 10, CancellationToken ct = default) =>
+        TremulaClient.ExpectList(await CallAsync("memory.top", opts: new Dictionary<string, object?> { ["limit"] = limit }, ct: ct).ConfigureAwait(false), "memory.top");
+
+    public async Task<bool> ShardSetDepthAsync(string prefix, int depth, CancellationToken ct = default) =>
+        TremulaClient.ExpectBool(await CallAsync("shard.set_depth", prefix, (long)depth, ct: ct).ConfigureAwait(false), "shard.set_depth");
+
+    public async Task<bool> ShardDelDepthAsync(string prefix, CancellationToken ct = default) =>
+        TremulaClient.ExpectBool(await CallAsync("shard.del_depth", prefix, ct: ct).ConfigureAwait(false), "shard.del_depth");
+
+    public async Task<Dictionary<string, object?>> ShardRulesAsync(CancellationToken ct = default) =>
+        TremulaClient.ExpectMap(await CallAsync("shard.rules", ct: ct).ConfigureAwait(false), "shard.rules");
+
+    public async Task<Dictionary<string, object?>> ShardRouteAsync(string path, CancellationToken ct = default) =>
+        TremulaClient.ExpectMap(await CallAsync("shard.route", path, ct: ct).ConfigureAwait(false), "shard.route");
+
+    public async Task<List<object?>> ShardStatsAsync(CancellationToken ct = default) =>
+        TremulaClient.ExpectList(await CallAsync("shard.stats", ct: ct).ConfigureAwait(false), "shard.stats");
+
+    public async Task<Dictionary<string, object?>> ClusterTopologyAsync(CancellationToken ct = default) =>
+        TremulaClient.ExpectMap(await CallAsync("cluster.topology", ct: ct).ConfigureAwait(false), "cluster.topology");
+
+    public async Task<Dictionary<string, object?>> ClusterDrainAsync(string? node = null, CancellationToken ct = default) =>
+        TremulaClient.ExpectMap(await CallAsync("cluster.drain", value: node, ct: ct).ConfigureAwait(false), "cluster.drain");
+
+    public async Task<Dictionary<string, object?>> ClusterUpgradeAsync(CancellationToken ct = default) =>
+        TremulaClient.ExpectMap(await CallAsync("cluster.upgrade", ct: ct).ConfigureAwait(false), "cluster.upgrade");
+
     public Task<object?> GetAsync(string path, string? consistency = null, CancellationToken ct = default) =>
         CallAsync("get", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct);
+
+    public async Task<T?> GetAsync<T>(string path, string? consistency = null, CancellationToken ct = default)
+    {
+        var raw = await GetAsync(path, consistency, ct).ConfigureAwait(false);
+        return raw is null ? default : TremulaMapper.FromValue<T>(raw);
+    }
 
     public async Task<Dictionary<string, object?>?> GetMetaAsync(string path, string? consistency = null, CancellationToken ct = default)
     {
@@ -491,6 +533,21 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
         return TremulaClient.ExpectBool(await CallAsync("set", path, value, opts, ct).ConfigureAwait(false), "set");
     }
 
+    public Task<bool> SetObjectAsync<T>(
+        string path,
+        T value,
+        long? ttlMs = null,
+        long? ttlS = null,
+        long? idleTtlMs = null,
+        DateTimeOffset? expiresAt = null,
+        bool nx = false,
+        bool xx = false,
+        bool keepTtl = false,
+        long? ifVersion = null,
+        string? consistency = null,
+        CancellationToken ct = default) =>
+        SetAsync(path, TremulaMapper.ToValue(value), ttlMs, ttlS, idleTtlMs, expiresAt, nx, xx, keepTtl, ifVersion, consistency, ct);
+
     public async Task<bool> MergeAsync(
         string path,
         object? value,
@@ -503,6 +560,16 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
         var opts = TremulaClient.BuildOpts(ttlMs: ttlMs, ttlS: ttlS, expiresAt: expiresAt, consistency: consistency);
         return TremulaClient.ExpectBool(await CallAsync("merge", path, value, opts, ct).ConfigureAwait(false), "merge");
     }
+
+    public Task<bool> MergeObjectAsync<T>(
+        string path,
+        T value,
+        long? ttlMs = null,
+        long? ttlS = null,
+        DateTimeOffset? expiresAt = null,
+        string? consistency = null,
+        CancellationToken ct = default) =>
+        MergeAsync(path, TremulaMapper.ToValue(value), ttlMs, ttlS, expiresAt, consistency, ct);
 
     public async Task<long> DelAsync(string path, string? consistency = null, CancellationToken ct = default) =>
         TremulaClient.ExpectLong(await CallAsync("del", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "del");
