@@ -615,13 +615,20 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
 
         var slotTargets = new Dictionary<int, TremulaNodeInfo>();
         TremulaNodeInfo? nilTarget = null;
+        TremulaNodeInfo? pluginTarget = null;
         var groups = new Dictionary<TremulaNodeInfo, List<int>>();
 
         foreach (int idx in indices)
         {
             int? slot = slots[idx];
             TremulaNodeInfo node;
-            if (slot.HasValue && writtenSlots.Contains(slot.Value))
+            if (requests[idx].Op.StartsWith("plugin.", StringComparison.Ordinal))
+            {
+                // One can depend on another, so that they have to be done in their order.
+                pluginTarget ??= SelectTarget(snap, requests[idx], slot, isWrite: false);
+                node = pluginTarget;
+            }
+            else if (slot.HasValue && writtenSlots.Contains(slot.Value))
             {
                 if (!slotTargets.TryGetValue(slot.Value, out node!))
                 {
