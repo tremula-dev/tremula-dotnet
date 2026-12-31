@@ -577,8 +577,8 @@ public abstract class TremulaOperations
 
     /// <summary>
     /// Attaches a component to the objects at <paramref name="pattern"/>, or replaces the one with the same pattern and name.
-    /// <paramref name="component"/> and <paramref name="settings"/> are hashes from <see cref="PluginPutAsync"/>. Without
-    /// <paramref name="component"/>, everything that isn't given stays as it is.
+    /// <paramref name="component"/> and <paramref name="settings"/> are hashes from <see cref="PluginPutAsync"/>.
+    /// Everything that isn't given stays as it is, also with a new component. Empty <paramref name="settings"/> remove them.
     /// </summary>
     /// <remarks>
     /// Returns once all nodes use it, which can take more than 30 seconds. If it validates changes, everything that is there
