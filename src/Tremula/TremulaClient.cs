@@ -200,11 +200,12 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
     {
         var flags = forwarded ? FrameFlags.Forwarded : FrameFlags.None;
         var tcs = new TaskCompletionSource<Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var payloads = EncodePayloads([request], 0, 1);
         ushort id = Register(1, allocatedId => _pending[allocatedId] = tcs);
 
         try
         {
-            await WriteRequestsAsync(id, flags, [request], 0, 1, ct).ConfigureAwait(false);
+            await WriteRequestsAsync(id, flags, payloads, ct).ConfigureAwait(false);
             var frame = await AwaitReplyAsync(tcs.Task, timeout, ct).ConfigureAwait(false);
             return UnwrapFrame(frame);
         }
@@ -221,7 +222,7 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         if (_closed)
             throw new NotSentException(_closeReason ?? "Connection closed");
 
-        await WriteRequestsAsync(Frame.ConnectionId, FrameFlags.NoReply, [request], 0, 1, ct).ConfigureAwait(false);
+        await WriteRequestsAsync(Frame.ConnectionId, FrameFlags.NoReply, EncodePayloads([request], 0, 1), ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -261,6 +262,7 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
             Exception? interruption = null;
             try
             {
+                var payloads = EncodePayloads(requests, offset, count);
                 ushort baseId = Register(count, id =>
                 {
                     batch = new PipelineBatch(id, count);
@@ -268,7 +270,7 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
                 });
                 try
                 {
-                    await WriteRequestsAsync(baseId, FrameFlags.None, requests, offset, count, ct).ConfigureAwait(false);
+                    await WriteRequestsAsync(baseId, FrameFlags.None, payloads, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -323,6 +325,7 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         var flags = forwarded ? FrameFlags.Forwarded : FrameFlags.None;
         var reply = new TaskCompletionSource<Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
         TremulaSubscription? sub = null;
+        var payloads = EncodePayloads([request], 0, 1);
         ushort id = Register(1, allocatedId =>
         {
             _pending[allocatedId] = reply;
@@ -332,7 +335,7 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
 
         try
         {
-            await WriteRequestsAsync(id, flags, [request], 0, 1, ct).ConfigureAwait(false);
+            await WriteRequestsAsync(id, flags, payloads, ct).ConfigureAwait(false);
             var ackFrame = await reply.Task.WaitAsync(ct).ConfigureAwait(false);
             sub!.Ack = UnwrapFrame(ackFrame);
             return sub;
@@ -481,12 +484,28 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         return highest;
     }
 
+    /// <summary>
+    /// Before an id is taken and anything is written, because a value that can't be encoded must not affect other requests.
+    /// </summary>
+    private static List<byte[]> EncodePayloads(IReadOnlyList<TremulaRequest> requests, int offset, int count)
+    {
+        var payloads = new List<byte[]>(count);
+        using var buffer = new MemoryStream(64);
+        for (int i = 0; i < count; i++)
+        {
+            buffer.SetLength(0);
+            requests[offset + i].EncodePayload(buffer);
+            if (buffer.Length > Frame.MaxPayloadBytes)
+                throw new TremulaProtocolException($"Frame payload length {buffer.Length} exceeds maximum {Frame.MaxPayloadBytes}");
+            payloads.Add(buffer.ToArray());
+        }
+        return payloads;
+    }
+
     private async Task WriteRequestsAsync(
         ushort startId,
         FrameFlags flags,
-        IReadOnlyList<TremulaRequest> requests,
-        int offset,
-        int count,
+        List<byte[]> payloads,
         CancellationToken ct)
     {
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
@@ -495,16 +514,12 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
             if (_closed)
                 throw new NotSentException(_closeReason ?? "Connection closed");
 
-            using var buf = new MemoryStream(Math.Min(count * 64, 32_768));
-            using var payloadBuf = new MemoryStream(64);
+            using var buf = new MemoryStream(Math.Min(payloads.Count * 64, 32_768));
             ushort id = startId;
 
-            for (int i = 0; i < count; i++)
+            foreach (var payload in payloads)
             {
-                payloadBuf.SetLength(0);
-                requests[offset + i].EncodePayload(payloadBuf);
-                payloadBuf.TryGetBuffer(out var payloadSeg);
-                Frame.WriteFrame(buf, FrameType.Request, flags, id, payloadSeg.AsSpan());
+                Frame.WriteFrame(buf, FrameType.Request, flags, id, payload);
 
                 if (buf.Length >= 16_384)
                 {

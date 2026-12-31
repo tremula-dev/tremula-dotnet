@@ -299,49 +299,18 @@ public sealed class IdentityTests : IAsyncLifetime
         await two.PipelineAsync([new("get", here), new("get", there)]);
         _server.Take();
 
-        // Whoever writes holds the connection up, so that the next request waits until it is closed.
-        using var value = new SlowCollection();
-        var writing = Task.Run(() => two.CallAsync("set", there, value));
-        Assert.True(value.Reached.Wait(5000));
+        // Encoded after the connection was chosen, and before it is used.
+        var value = new HookedCollection(() =>
+        {
+            other.Disconnect();
+            Thread.Sleep(200);
+        });
         _server.Failures.Enqueue(FakeServer.Failure.Disconnect);
         // The path only decides where it goes.
         var rollBack = new TremulaRequest("plugin.attach", here, opts: new Dictionary<string, object?> { ["former"] = true });
-        var pipeline = two.PipelineAsync([rollBack, new("get", there)]);
-        await Task.Delay(200);
-        other.Disconnect();
-        await Task.Delay(200);
-        value.Continue.Set();
-
-        await Assert.ThrowsAnyAsync<IOException>(() => pipeline);
-        await writing;
+        await Assert.ThrowsAnyAsync<IOException>(() => two.PipelineAsync([rollBack, new("set", there, value)]));
+        Assert.True(value.IsEncoded);
         Assert.Single(_server.Take(), request => (string)request[0]! == "plugin.attach");
-    }
-
-    private sealed class SlowCollection : System.Collections.ICollection, IDisposable
-    {
-        public ManualResetEventSlim Reached { get; } = new();
-        public ManualResetEventSlim Continue { get; } = new();
-
-        public int Count
-        {
-            get
-            {
-                Reached.Set();
-                Continue.Wait(5000);
-                return 0;
-            }
-        }
-
-        public bool IsSynchronized => false;
-        public object SyncRoot => this;
-        public void CopyTo(Array array, int index) { }
-        public System.Collections.IEnumerator GetEnumerator() => Array.Empty<object>().GetEnumerator();
-
-        public void Dispose()
-        {
-            Reached.Dispose();
-            Continue.Dispose();
-        }
     }
 
     [Fact]
