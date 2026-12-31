@@ -5,11 +5,10 @@ namespace Tremula.Tests;
 
 public sealed class ClusterIntegrationTests
 {
-    [Fact]
+    [ServerFact]
     public async Task ThreeNodeCluster_RoutingConsistencyPipelineAndFailover()
     {
-        var bin = TestServerHelper.ResolveBinary();
-        if (bin is null) return;
+        var bin = TestServerHelper.ResolveBinary()!;
 
         string tmpDir = Path.Combine(Path.GetTempPath(), $"tremula-dotnet-cluster-{Guid.NewGuid():N}");
         string storeDir = Path.Combine(tmpDir, "store");
