@@ -13,6 +13,8 @@ internal sealed class FakeServer : IDisposable
     {
         TryAgain,
         Disconnect,
+        /// <summary>The reply comes just before the next one.</summary>
+        Late,
     }
 
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
@@ -72,6 +74,7 @@ internal sealed class FakeServer : IDisposable
         try
         {
             var stream = connection.GetStream();
+            using var late = new MemoryStream();
             while (true)
             {
                 var frame = await Frame.ReadAsync(stream);
@@ -97,7 +100,13 @@ internal sealed class FakeServer : IDisposable
                     Frame.WriteFrame(reply, FrameType.Error, FrameFlags.None, frame.Id, Cbor.EncodeError(new TremulaClientException("TRYAGAIN", "later")));
                 else
                     Frame.WriteFrame(reply, FrameType.Response, FrameFlags.None, frame.Id, Cbor.Encode(isOurs ? Topology() : Answer(request)));
-                await stream.WriteAsync(reply.ToArray());
+                if (failure == Failure.Late)
+                {
+                    reply.WriteTo(late);
+                    continue;
+                }
+                await stream.WriteAsync((byte[])[.. late.ToArray(), .. reply.ToArray()]);
+                late.SetLength(0);
             }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)

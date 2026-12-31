@@ -14,6 +14,7 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
     public const int MaxPipelineBatch = 16_384;
 
     private readonly Stream _stream;
+    // Never disposed, because those that wait for it would wait forever.
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly object _stateLock = new();
     private readonly Dictionary<ushort, TaskCompletionSource<Frame>> _pending = new();
@@ -206,15 +207,17 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         try
         {
             await WriteRequestsAsync(id, flags, payloads, ct).ConfigureAwait(false);
-            var frame = await AwaitReplyAsync(tcs.Task, timeout, ct).ConfigureAwait(false);
-            return UnwrapFrame(frame);
         }
         catch
         {
+            // Either nothing was written, or the connection is closed.
             lock (_stateLock)
                 _pending.Remove(id);
             throw;
         }
+
+        // From here on, the id is in use until the reply has come, even if nobody waits for it anymore.
+        return UnwrapFrame(await AwaitReplyAsync(tcs.Task, timeout, ct).ConfigureAwait(false));
     }
 
     internal override async Task SendNoReplyAsync(TremulaRequest request, CancellationToken ct)
@@ -272,9 +275,11 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
                 {
                     await WriteRequestsAsync(baseId, FrameFlags.None, payloads, ct).ConfigureAwait(false);
                 }
-                catch (Exception ex)
+                catch
                 {
-                    ShutDown($"Pipeline was interrupted: {ex.Message}", ex);
+                    // Either nothing was written, or the connection is closed.
+                    lock (_stateLock)
+                        _batches.Remove(batch!);
                     throw;
                 }
                 await batch!.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
@@ -336,19 +341,51 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         try
         {
             await WriteRequestsAsync(id, flags, payloads, ct).ConfigureAwait(false);
-            var ackFrame = await reply.Task.WaitAsync(ct).ConfigureAwait(false);
-            sub!.Ack = UnwrapFrame(ackFrame);
-            return sub;
         }
         catch
         {
+            // Either nothing was written, or the connection is closed.
             lock (_stateLock)
             {
                 _pending.Remove(id);
                 _subscriptions.Remove(id);
             }
-            sub?.Complete();
+            sub!.Complete();
             throw;
+        }
+
+        try
+        {
+            sub!.Ack = UnwrapFrame(await reply.Task.WaitAsync(ct).ConfigureAwait(false));
+            return sub;
+        }
+        catch
+        {
+            sub!.Complete();
+            _ = AbandonAsync(sub, reply.Task);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Ends a subscription that nobody has got. Its id stays in use until the server has replied, and until it is
+    /// unsubscribed if the reply is that it has started.
+    /// </summary>
+    private async Task AbandonAsync(TremulaSubscription sub, Task<Frame> reply)
+    {
+        try
+        {
+            if ((await reply.ConfigureAwait(false)).Type != FrameType.Error)
+            {
+                await UnsubscribeAsync(sub).ConfigureAwait(false);
+                return;
+            }
+            lock (_stateLock)
+                _subscriptions.Remove(sub.Id);
+        }
+        catch
+        {
+            // The connection is closed.
         }
     }
 
@@ -392,7 +429,6 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
         ShutDown("Client is closed");
-        _writeLock.Dispose();
     }
 
     public async ValueTask DisposeAsync()
@@ -408,7 +444,6 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         {
             // Reader loop errors are already surfaced to pending callers.
         }
-        _writeLock.Dispose();
     }
 
     // --- Internals ---
@@ -502,6 +537,9 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         return payloads;
     }
 
+    /// <summary>
+    /// If this fails, either nothing was written, or the connection is closed: nothing may follow a part of a frame.
+    /// </summary>
     private async Task WriteRequestsAsync(
         ushort startId,
         FrameFlags flags,
@@ -509,10 +547,13 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         CancellationToken ct)
     {
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        bool isWriting = false;
         try
         {
             if (_closed)
                 throw new NotSentException(_closeReason ?? "Connection closed");
+            ct.ThrowIfCancellationRequested();
+            isWriting = true;
 
             using var buf = new MemoryStream(Math.Min(payloads.Count * 64, 32_768));
             ushort id = startId;
@@ -540,14 +581,13 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
 
             await _stream.FlushAsync(ct).ConfigureAwait(false);
         }
-        catch (NotSentException)
+        catch (Exception ex) when (isWriting)
         {
+            // While the lock is still held, so that nobody writes behind it.
+            ShutDown($"A request was interrupted while it was written: {ex.Message}", ex);
+            if (ex is SocketException or ObjectDisposedException)
+                throw new IOException(ex.Message, ex);
             throw;
-        }
-        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
-        {
-            ShutDown(ex.Message, ex);
-            throw ex is IOException ? ex : new IOException(ex.Message, ex);
         }
         finally
         {
