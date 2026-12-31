@@ -87,12 +87,11 @@ public sealed class PluginsIntegrationTests(PluginsFixture fixture) : IClassFixt
 
     private static Dictionary<string, object?> Map(params (string Key, object? Value)[] pairs) => pairs.ToDictionary(p => p.Key, p => p.Value);
 
-    [Theory]
+    [ServerTheory]
     [InlineData("client")]
     [InlineData("cluster")]
     public async Task GatesDecideAboutUsersButNotTheApplication(string kind)
     {
-        if (fixture.Client is null) return;
         var (app, ann, bob) = (App(kind), User(kind, "ann"), User(kind, "bob"));
         for (int i = 0; i < 6; i++)
         {
@@ -119,12 +118,11 @@ public sealed class PluginsIntegrationTests(PluginsFixture fixture) : IClassFixt
         await AssertCodeAsync("NOPERM", () => ann.PluginListAsync());
     }
 
-    [Theory]
+    [ServerTheory]
     [InlineData("client")]
     [InlineData("cluster")]
     public async Task MethodsAreCalled(string kind)
     {
-        if (fixture.Client is null) return;
         var app = App(kind);
         Assert.Equal(1L, await app.CallMethodAsync($"probe.{kind}.incr"));
         Assert.Equal(2L, await app.CallMethodAsync($"probe.{kind}.incr", consistency: "eventual"));
@@ -135,14 +133,13 @@ public sealed class PluginsIntegrationTests(PluginsFixture fixture) : IClassFixt
         Assert.Equal([3L, 4L], await app.PipelineAsync([new("call", $"probe.{kind}.incr"), new("call", $"probe.{kind}.incr")]));
     }
 
-    [Theory]
+    [ServerTheory]
     [InlineData("watch")]
     [InlineData("live_query")]
     [InlineData("stream")]
     public async Task SubscriptionsOnlyShowWhatIsAllowed(string kind)
     {
-        if (fixture.Client is null) return;
-        var client = fixture.Client;
+        var client = fixture.Client!;
         var (ann, bob) = (client.WithIdentity("ann"), client.WithIdentity("bob"));
         string path = $"orders.sub_{kind}", secret = $"{path}.secret";
         await client.SetAsync(path, Map(("state", "new"), ("owner", "ann")));
@@ -182,12 +179,11 @@ public sealed class PluginsIntegrationTests(PluginsFixture fixture) : IClassFixt
         }
     }
 
-    [Theory]
+    [ServerTheory]
     [InlineData("client")]
     [InlineData("cluster")]
     public async Task PluginsAreAttachedAndDetached(string kind)
     {
-        if (fixture.Client is null) return;
         var app = App(kind);
         string name = $"users.{kind}.name";
         await app.SetAsync($"users.{kind}", Map(("name", 1L)));

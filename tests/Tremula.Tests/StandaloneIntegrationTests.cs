@@ -16,6 +16,9 @@ internal static class TestServerHelper
         return File.Exists(path) ? path : null;
     }
 
+    public static string? SkipReason =>
+        ResolveBinary() is null ? "There is no server: TREMULA_BIN has to be the path of its binary" : null;
+
     public static int GetFreePort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -94,11 +97,10 @@ internal static class TestServerHelper
 
 public sealed class StandaloneIntegrationTests
 {
-    [Fact]
+    [ServerFact]
     public async Task FullStandaloneFeatureSuite()
     {
-        var bin = TestServerHelper.ResolveBinary();
-        if (bin is null) return; // Cleanly skip when binary unavailable
+        var bin = TestServerHelper.ResolveBinary()!;
 
         int port = TestServerHelper.GetFreePort();
         Process? server = null;
@@ -352,11 +354,10 @@ public sealed class StandaloneIntegrationTests
         }
     }
 
-    [Fact]
+    [ServerFact]
     public async Task AclAuthenticationEnforced()
     {
-        var bin = TestServerHelper.ResolveBinary();
-        if (bin is null) return;
+        var bin = TestServerHelper.ResolveBinary()!;
 
         int port = TestServerHelper.GetFreePort();
         Process? server = null;
@@ -412,11 +413,10 @@ public sealed class StandaloneIntegrationTests
     public sealed record SessionPatch(
         [property: JsonPropertyName("note")] string Note);
 
-    [Fact]
+    [ServerFact]
     public async Task ObjectMapping_SetSurgicalIncrMergeAndHydrate()
     {
-        var bin = TestServerHelper.ResolveBinary();
-        if (bin is null) return;
+        var bin = TestServerHelper.ResolveBinary()!;
 
         int port = TestServerHelper.GetFreePort();
         Process? server = null;
