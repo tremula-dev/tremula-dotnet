@@ -27,7 +27,7 @@ public sealed record TremulaNodeInfo(
 /// Topology-aware Tremula cluster client with automatic slot routing, 1,500 ms read-your-writes
 /// stickiness, per-slot <c>write_id</c> idempotency, hedged topology refresh, and failover retries.
 /// </summary>
-public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
+public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, IDisposable
 {
     public const int ReadYourWritesMs = 1500;
     private const int ReadAttempts = 8;
@@ -287,6 +287,11 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
         ConnectAsync([(host, port)], token, useTls, customCaCertificates, certificateValidationCallback, writeTimeout, ct);
 
     /// <summary>
+    /// This client on behalf of somebody who uses the application. See <see cref="TremulaClient.WithIdentity"/>.
+    /// </summary>
+    public IdentifiedClusterClient WithIdentity(object identity) => new(this, identity);
+
+    /// <summary>
     /// Refreshes the cluster topology from known healthy nodes or seeds using hedged requests.
     /// </summary>
     public async Task RefreshAsync(CancellationToken ct = default)
@@ -357,15 +362,7 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
         throw lastError ?? new TremulaException("Unable to reach any cluster node");
     }
 
-    public Task<object?> CallAsync(
-        string op,
-        string? path = null,
-        object? value = null,
-        IDictionary<string, object?>? opts = null,
-        CancellationToken ct = default) =>
-        CallAsync(new TremulaRequest(op, path, value, opts), ct);
-
-    public async Task<object?> CallAsync(TremulaRequest request, CancellationToken ct = default)
+    public override async Task<object?> CallAsync(TremulaRequest request, CancellationToken ct = default)
     {
         if (request.IsWrite)
             return await ExecuteWriteAsync(request, ct).ConfigureAwait(false);
@@ -381,10 +378,10 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
                 var node = SelectTarget(snap, request, slot, isWrite: false);
                 return await SendToAsync(node, c => c.CallAsync(request, ct: ct), ct).ConfigureAwait(false);
             }
-            catch (TremulaClientException ex) when (ex.Code == "TRYAGAIN" && attempts < ReadAttempts)
+            catch (TremulaClientException ex) when (ex.Code == "TRYAGAIN" && attempts < ReadAttempts && CanRepeat(request, ex))
             {
             }
-            catch (Exception ex) when (IsTransientIoError(ex) && attempts < ReadAttempts)
+            catch (Exception ex) when (IsTransientIoError(ex) && attempts < ReadAttempts && CanRepeat(request, ex))
             {
             }
 
@@ -396,7 +393,7 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
     /// Routes a batch of requests to the appropriate slot owners concurrently, preserving
     /// per-slot ordering and automatically retrying temporary failures with idempotent <c>write_id</c>s.
     /// </summary>
-    public async Task<List<object?>> PipelineAsync(IReadOnlyList<TremulaRequest> requests, CancellationToken ct = default)
+    public override async Task<List<object?>> PipelineAsync(IReadOnlyList<TremulaRequest> requests, CancellationToken ct = default)
     {
         var results = new List<object?>(requests.Count);
         for (int i = 0; i < requests.Count; i++) results.Add(null);
@@ -431,7 +428,7 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
                 remaining = failed;
                 if (tempError is not null)
                     throw tempError;
-            }, ct).ConfigureAwait(false);
+            }, ct, ex => remaining.All(i => CanRepeat(requests[i], ex))).ConfigureAwait(false);
 
             return results;
         }
@@ -439,508 +436,6 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
         {
             ReleaseWriteIds(taken);
         }
-    }
-
-    // --- Convenience Operations (Parity with TremulaClient) ---
-
-    public Task<object?> PingAsync(string? message = null, CancellationToken ct = default) =>
-        CallAsync("ping", value: message, ct: ct);
-
-    public async Task<Dictionary<string, object?>> InfoAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("info", ct: ct).ConfigureAwait(false), "info");
-
-    public async Task<Dictionary<string, object?>> MetricsAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("metrics", ct: ct).ConfigureAwait(false), "metrics");
-
-    public async Task<long> DbSizeAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("dbsize", ct: ct).ConfigureAwait(false), "dbsize");
-
-    public async Task<bool> FlushAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("flush", ct: ct).ConfigureAwait(false), "flush");
-
-    public async Task<long> SaveAsync(bool all = false, CancellationToken ct = default)
-    {
-        var opts = all ? new Dictionary<string, object?> { ["all"] = true } : null;
-        return TremulaClient.ExpectLong(await CallAsync("save", opts: opts, ct: ct).ConfigureAwait(false), "save");
-    }
-
-    public async Task<long?> MemoryUsageAsync(string path, CancellationToken ct = default)
-    {
-        var res = await CallAsync("memory.usage", path, ct: ct).ConfigureAwait(false);
-        return res is null ? null : TremulaClient.ExpectLong(res, "memory.usage");
-    }
-
-    public async Task<Dictionary<string, object?>> MemoryStatsAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("memory.stats", ct: ct).ConfigureAwait(false), "memory.stats");
-
-    public async Task<List<object?>> MemoryTopAsync(long limit = 10, CancellationToken ct = default) =>
-        TremulaClient.ExpectList(await CallAsync("memory.top", opts: new Dictionary<string, object?> { ["limit"] = limit }, ct: ct).ConfigureAwait(false), "memory.top");
-
-    public async Task<bool> ShardSetDepthAsync(string prefix, int depth, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("shard.set_depth", prefix, (long)depth, ct: ct).ConfigureAwait(false), "shard.set_depth");
-
-    public async Task<bool> ShardDelDepthAsync(string prefix, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("shard.del_depth", prefix, ct: ct).ConfigureAwait(false), "shard.del_depth");
-
-    public async Task<Dictionary<string, object?>> ShardRulesAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("shard.rules", ct: ct).ConfigureAwait(false), "shard.rules");
-
-    public async Task<Dictionary<string, object?>> ShardRouteAsync(string path, CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("shard.route", path, ct: ct).ConfigureAwait(false), "shard.route");
-
-    public async Task<List<object?>> ShardStatsAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectList(await CallAsync("shard.stats", ct: ct).ConfigureAwait(false), "shard.stats");
-
-    public async Task<Dictionary<string, object?>> ClusterTopologyAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("cluster.topology", ct: ct).ConfigureAwait(false), "cluster.topology");
-
-    public async Task<Dictionary<string, object?>> ClusterDrainAsync(string? node = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("cluster.drain", value: node, ct: ct).ConfigureAwait(false), "cluster.drain");
-
-    public async Task<Dictionary<string, object?>> ClusterUpgradeAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("cluster.upgrade", ct: ct).ConfigureAwait(false), "cluster.upgrade");
-
-    public Task<object?> GetAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        CallAsync("get", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct);
-
-    public async Task<T?> GetAsync<T>(string path, string? consistency = null, CancellationToken ct = default)
-    {
-        var raw = await GetAsync(path, consistency, ct).ConfigureAwait(false);
-        return raw is null ? default : TremulaMapper.FromValue<T>(raw);
-    }
-
-    public async Task<Dictionary<string, object?>?> GetMetaAsync(string path, string? consistency = null, CancellationToken ct = default)
-    {
-        var res = await CallAsync("get_meta", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false);
-        return res is null ? null : TremulaClient.ExpectMap(res, "get_meta");
-    }
-
-    public async Task<bool> SetAsync(
-        string path,
-        object? value,
-        long? ttlMs = null,
-        long? ttlS = null,
-        long? idleTtlMs = null,
-        DateTimeOffset? expiresAt = null,
-        bool nx = false,
-        bool xx = false,
-        bool keepTtl = false,
-        long? ifVersion = null,
-        string? consistency = null,
-        CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(ttlMs, ttlS, idleTtlMs, expiresAt, nx, xx, keepTtl, ifVersion, consistency);
-        return TremulaClient.ExpectBool(await CallAsync("set", path, value, opts, ct).ConfigureAwait(false), "set");
-    }
-
-    public Task<bool> SetObjectAsync<T>(
-        string path,
-        T value,
-        long? ttlMs = null,
-        long? ttlS = null,
-        long? idleTtlMs = null,
-        DateTimeOffset? expiresAt = null,
-        bool nx = false,
-        bool xx = false,
-        bool keepTtl = false,
-        long? ifVersion = null,
-        string? consistency = null,
-        CancellationToken ct = default) =>
-        SetAsync(path, TremulaMapper.ToValue(value), ttlMs, ttlS, idleTtlMs, expiresAt, nx, xx, keepTtl, ifVersion, consistency, ct);
-
-    public async Task<bool> MergeAsync(
-        string path,
-        object? value,
-        long? ttlMs = null,
-        long? ttlS = null,
-        DateTimeOffset? expiresAt = null,
-        string? consistency = null,
-        CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(ttlMs: ttlMs, ttlS: ttlS, expiresAt: expiresAt, consistency: consistency);
-        return TremulaClient.ExpectBool(await CallAsync("merge", path, value, opts, ct).ConfigureAwait(false), "merge");
-    }
-
-    public Task<bool> MergeObjectAsync<T>(
-        string path,
-        T value,
-        long? ttlMs = null,
-        long? ttlS = null,
-        DateTimeOffset? expiresAt = null,
-        string? consistency = null,
-        CancellationToken ct = default) =>
-        MergeAsync(path, TremulaMapper.ToValue(value), ttlMs, ttlS, expiresAt, consistency, ct);
-
-    public async Task<long> DelAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("del", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "del");
-
-    public async Task<bool> ExistsAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("exists", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "exists");
-
-    public async Task<string> TypeAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectString(await CallAsync("type", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "type");
-
-    public async Task<List<string>> ChildrenAsync(string path = ".", string? consistency = null, CancellationToken ct = default)
-    {
-        var list = TremulaClient.ExpectList(await CallAsync("children", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "children");
-        return list.Select(static x => TremulaClient.ExpectString(x, "children")).ToList();
-    }
-
-    public async Task<long> IncrAsync(string path, long delta = 1, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("incr", path, delta == 1 ? null : delta, TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "incr");
-
-    public async Task<long> DecrAsync(string path, long delta = 1, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("decr", path, delta == 1 ? null : delta, TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "decr");
-
-    public async Task<double> IncrFloatAsync(string path, double delta, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectDouble(await CallAsync("incr_float", path, delta, TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "incr_float");
-
-    public async Task<bool> ToggleAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("toggle", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "toggle");
-
-    public async Task<bool> ExpireAsync(
-        string path,
-        long? ttlMs = null,
-        long? ttlS = null,
-        long? idleTtlMs = null,
-        DateTimeOffset? expiresAt = null,
-        string? consistency = null,
-        CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(ttlMs: ttlMs, ttlS: ttlS, idleTtlMs: idleTtlMs, expiresAt: expiresAt, consistency: consistency);
-        return TremulaClient.ExpectBool(await CallAsync("expire", path, opts: opts, ct: ct).ConfigureAwait(false), "expire");
-    }
-
-    public async Task<bool> PersistAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("persist", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "persist");
-
-    public async Task<bool> TouchAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("touch", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "touch");
-
-    public async Task<long> PttlAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("pttl", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "pttl");
-
-    public async Task<long> TtlAsync(string path, string? consistency = null, CancellationToken ct = default)
-    {
-        long ms = await PttlAsync(path, consistency, ct).ConfigureAwait(false);
-        return ms < 0 ? ms : (ms + 500) / 1000;
-    }
-
-    public async Task<Dictionary<string, object?>> BatchAsync(
-        IEnumerable<TremulaRequest> ops,
-        IEnumerable<IDictionary<string, object?>>? guards = null,
-        string? path = null,
-        string? consistency = null,
-        CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency);
-        if (guards is not null)
-        {
-            var guardList = guards.Select(static g => (object?)g).ToList();
-            if (guardList.Count > 0)
-            {
-                opts ??= new Dictionary<string, object?>(StringComparer.Ordinal);
-                opts["guards"] = guardList;
-            }
-        }
-        var encodedOps = ops.Select(static r => (object?)r.ToValue()).ToList();
-        return TremulaClient.ExpectMap(await CallAsync("batch", path, encodedOps, opts, ct).ConfigureAwait(false), "batch");
-    }
-
-    public async Task<Dictionary<string, object?>> LeaseAcquireAsync(string path, long ttlMs, string owner, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("lease.acquire", path, owner, TremulaClient.BuildOpts(ttlMs: ttlMs, consistency: consistency), ct).ConfigureAwait(false), "lease.acquire");
-
-    public async Task<Dictionary<string, object?>> LeaseRenewAsync(string path, long fence, long ttlMs, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("lease.renew", path, fence, TremulaClient.BuildOpts(ttlMs: ttlMs, consistency: consistency), ct).ConfigureAwait(false), "lease.renew");
-
-    public async Task<bool> LeaseReleaseAsync(string path, long fence, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("lease.release", path, fence, TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "lease.release");
-
-    public async Task<long> ListPushAsync(string path, IEnumerable<object?> values, bool left = false, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency);
-        if (left) (opts ??= new(StringComparer.Ordinal))["left"] = true;
-        return TremulaClient.ExpectLong(await CallAsync("list.push", path, values.ToList(), opts, ct).ConfigureAwait(false), "list.push");
-    }
-
-    public Task<object?> ListPopAsync(string path, bool left = false, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency);
-        if (left) (opts ??= new(StringComparer.Ordinal))["left"] = true;
-        return CallAsync("list.pop", path, opts: opts, ct: ct);
-    }
-
-    public async Task<List<object?>> ListRangeAsync(string path, long start = 0, long stop = -1, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["start"] = start;
-        opts["stop"] = stop;
-        return TremulaClient.ExpectList(await CallAsync("list.range", path, opts: opts, ct: ct).ConfigureAwait(false), "list.range");
-    }
-
-    public async Task<long> ListLenAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("list.len", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "list.len");
-
-    public async Task<long> SetAddAsync(string path, IEnumerable<object?> members, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("set.add", path, members.ToList(), TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "set.add");
-
-    public async Task<long> SetRemAsync(string path, IEnumerable<object?> members, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("set.rem", path, members.ToList(), TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "set.rem");
-
-    public async Task<TremulaSet> SetMembersAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectSet(await CallAsync("set.members", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "set.members");
-
-    public async Task<bool> SetIsMemberAsync(string path, object? member, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("set.is_member", path, member, TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "set.is_member");
-
-    public async Task<long> SetCardAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("set.card", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "set.card");
-
-    public Task<long> ZSetAddAsync(string path, object? member, double score, string? consistency = null, CancellationToken ct = default) =>
-        ZSetAddAsync(path, [(member, score)], consistency, ct);
-
-    public async Task<long> ZSetAddAsync(string path, IEnumerable<(object? Member, double Score)> entries, string? consistency = null, CancellationToken ct = default)
-    {
-        var pairs = entries.Select(static e => (object?)new List<object?> { e.Member, e.Score }).ToList();
-        return TremulaClient.ExpectLong(await CallAsync("zset.add", path, pairs, TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "zset.add");
-    }
-
-    public async Task<long> ZSetRemAsync(string path, IEnumerable<object?> members, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("zset.rem", path, members.ToList(), TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "zset.rem");
-
-    public async Task<double?> ZSetScoreAsync(string path, object? member, string? consistency = null, CancellationToken ct = default)
-    {
-        var res = await CallAsync("zset.score", path, member, TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false);
-        return res is null ? null : TremulaClient.ExpectDouble(res, "zset.score");
-    }
-
-    public async Task<long?> ZSetRankAsync(string path, object? member, bool reverse = false, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["reverse"] = reverse;
-        var res = await CallAsync("zset.rank", path, member, opts, ct).ConfigureAwait(false);
-        return res is null ? null : TremulaClient.ExpectLong(res, "zset.rank");
-    }
-
-    public async Task<List<object?>> ZSetRangeAsync(string path, long start = 0, long stop = -1, bool reverse = false, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["start"] = start;
-        opts["stop"] = stop;
-        opts["reverse"] = reverse;
-        return TremulaClient.ExpectList(await CallAsync("zset.range", path, opts: opts, ct: ct).ConfigureAwait(false), "zset.range");
-    }
-
-    public async Task<List<object?>> ZSetRangeByScoreAsync(string path, double? min = null, double? max = null, long? limit = null, bool reverse = false, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (min.HasValue) opts["min"] = min.Value;
-        if (max.HasValue) opts["max"] = max.Value;
-        if (limit.HasValue) opts["limit"] = limit.Value;
-        if (reverse) opts["reverse"] = true;
-        return TremulaClient.ExpectList(await CallAsync("zset.range_by_score", path, opts: opts.Count > 0 ? opts : null, ct: ct).ConfigureAwait(false), "zset.range_by_score");
-    }
-
-    public async Task<double> ZSetIncrAsync(string path, object? member, double delta, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["delta"] = delta;
-        return TremulaClient.ExpectDouble(await CallAsync("zset.incr", path, member, opts, ct).ConfigureAwait(false), "zset.incr");
-    }
-
-    public async Task<long> ZSetCardAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("zset.card", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "zset.card");
-
-    public async Task<List<object?>> ZSetPopMinAsync(string path, long count = 1, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["count"] = count;
-        return TremulaClient.ExpectList(await CallAsync("zset.pop_min", path, opts: opts, ct: ct).ConfigureAwait(false), "zset.pop_min");
-    }
-
-    public async Task<List<object?>> ZSetPopMaxAsync(string path, long count = 1, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["count"] = count;
-        return TremulaClient.ExpectList(await CallAsync("zset.pop_max", path, opts: opts, ct: ct).ConfigureAwait(false), "zset.pop_max");
-    }
-
-    public async Task<string> StreamAddAsync(string path, object? payload, long? maxLen = null, long? maxAgeMs = null, string? id = null, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (maxLen.HasValue) opts["max_len"] = maxLen.Value;
-        if (maxAgeMs.HasValue) opts["max_age_ms"] = maxAgeMs.Value;
-        if (id is not null) opts["id"] = id;
-        return TremulaClient.ExpectString(await CallAsync("stream.add", path, payload, opts.Count > 0 ? opts : null, ct).ConfigureAwait(false), "stream.add");
-    }
-
-    public async Task<List<object?>> StreamRangeAsync(string path, string start = "-", string stop = "+", long? count = null, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["start"] = start;
-        opts["end"] = stop;
-        if (count.HasValue) opts["count"] = count.Value;
-        return TremulaClient.ExpectList(await CallAsync("stream.range", path, opts: opts, ct: ct).ConfigureAwait(false), "stream.range");
-    }
-
-    public async Task<long> StreamLenAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("stream.len", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "stream.len");
-
-    public async Task<long> StreamTrimAsync(string path, long? maxLen = null, long? maxAgeMs = null, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (maxLen.HasValue) opts["max_len"] = maxLen.Value;
-        if (maxAgeMs.HasValue) opts["max_age_ms"] = maxAgeMs.Value;
-        return TremulaClient.ExpectLong(await CallAsync("stream.trim", path, opts: opts.Count > 0 ? opts : null, ct: ct).ConfigureAwait(false), "stream.trim");
-    }
-
-    public async Task<bool> StreamGroupCreateAsync(string path, string group, string start = "$", bool mkstream = true, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["group"] = group;
-        opts["start"] = start;
-        if (!mkstream) opts["mkstream"] = false;
-        return TremulaClient.ExpectBool(await CallAsync("stream.group.create", path, opts: opts, ct: ct).ConfigureAwait(false), "stream.group.create");
-    }
-
-    public async Task<List<object?>> StreamGroupReadAsync(string path, string group, string consumer, long count = 10, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["group"] = group;
-        opts["consumer"] = consumer;
-        opts["count"] = count;
-        return TremulaClient.ExpectList(await CallAsync("stream.group.read", path, opts: opts, ct: ct).ConfigureAwait(false), "stream.group.read");
-    }
-
-    public async Task<long> StreamGroupAckAsync(string path, string group, IEnumerable<string> ids, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["group"] = group;
-        return TremulaClient.ExpectLong(await CallAsync("stream.group.ack", path, ids.Select(static x => (object?)x).ToList(), opts, ct).ConfigureAwait(false), "stream.group.ack");
-    }
-
-    public async Task<List<object?>> StreamGroupPendingAsync(string path, string group, string? consumer = null, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["group"] = group;
-        if (consumer is not null) opts["consumer"] = consumer;
-        return TremulaClient.ExpectList(await CallAsync("stream.group.pending", path, opts: opts, ct: ct).ConfigureAwait(false), "stream.group.pending");
-    }
-
-    public Task<long> BloomAddAsync(string path, object? item, long? capacity = null, double? errorRate = null, string? consistency = null, CancellationToken ct = default) =>
-        BloomAddAsync(path, new[] { item }, capacity, errorRate, consistency, ct);
-
-    public async Task<long> BloomAddAsync(string path, IEnumerable<object?> items, long? capacity = null, double? errorRate = null, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (capacity.HasValue) opts["capacity"] = capacity.Value;
-        if (errorRate.HasValue) opts["error_rate"] = errorRate.Value;
-        return TremulaClient.ExpectLong(await CallAsync("bloom.add", path, items.ToList(), opts.Count > 0 ? opts : null, ct).ConfigureAwait(false), "bloom.add");
-    }
-
-    public async Task<bool> BloomExistsAsync(string path, object? item, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("bloom.exists", path, item, TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "bloom.exists");
-
-    public async Task<Dictionary<string, object?>?> BloomInfoAsync(string path, string? consistency = null, CancellationToken ct = default)
-    {
-        var res = await CallAsync("bloom.info", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false);
-        return res is null ? null : TremulaClient.ExpectMap(res, "bloom.info");
-    }
-
-    public async Task<bool> HllAddAsync(string path, IEnumerable<object?> items, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("hll.add", path, items.ToList(), TremulaClient.BuildOpts(consistency: consistency), ct).ConfigureAwait(false), "hll.add");
-
-    public async Task<long> HllCountAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("hll.count", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "hll.count");
-
-    public async Task<long> HllMergeAsync(string path, IEnumerable<string> sources, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["sources"] = sources.Select(static s => (object?)s).ToList();
-        return TremulaClient.ExpectLong(await CallAsync("hll.merge", path, opts: opts, ct: ct).ConfigureAwait(false), "hll.merge");
-    }
-
-    public async Task<List<object?>> TsAddAsync(string path, double value, long? timestampMs = null, long? maxLen = null, long? maxAgeMs = null, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (timestampMs.HasValue) opts["timestamp_ms"] = timestampMs.Value;
-        if (maxLen.HasValue) opts["max_len"] = maxLen.Value;
-        if (maxAgeMs.HasValue) opts["max_age_ms"] = maxAgeMs.Value;
-        return TremulaClient.ExpectList(await CallAsync("ts.add", path, value, opts.Count > 0 ? opts : null, ct).ConfigureAwait(false), "ts.add");
-    }
-
-    public async Task<List<object?>> TsRangeAsync(string path, long? fromMs = null, long? toMs = null, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (fromMs.HasValue) opts["from_ms"] = fromMs.Value;
-        if (toMs.HasValue) opts["to_ms"] = toMs.Value;
-        return TremulaClient.ExpectList(await CallAsync("ts.range", path, opts: opts.Count > 0 ? opts : null, ct: ct).ConfigureAwait(false), "ts.range");
-    }
-
-    public async Task<List<object?>?> TsLatestAsync(string path, string? consistency = null, CancellationToken ct = default)
-    {
-        var res = await CallAsync("ts.latest", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false);
-        return res is null ? null : TremulaClient.ExpectList(res, "ts.latest");
-    }
-
-    public async Task<List<object?>> TsAggregateAsync(string path, string agg, long bucketMs, long? fromMs = null, long? toMs = null, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["agg"] = agg;
-        opts["bucket_ms"] = bucketMs;
-        if (fromMs.HasValue) opts["from_ms"] = fromMs.Value;
-        if (toMs.HasValue) opts["to_ms"] = toMs.Value;
-        return TremulaClient.ExpectList(await CallAsync("ts.aggregate", path, opts: opts, ct: ct).ConfigureAwait(false), "ts.aggregate");
-    }
-
-    public async Task<long> TsLenAsync(string path, string? consistency = null, CancellationToken ct = default) =>
-        TremulaClient.ExpectLong(await CallAsync("ts.len", path, opts: TremulaClient.BuildOpts(consistency: consistency), ct: ct).ConfigureAwait(false), "ts.len");
-
-    public async Task<long> BitGetAsync(string path, long offset, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["offset"] = offset;
-        return TremulaClient.ExpectLong(await CallAsync("bit.get", path, opts: opts, ct: ct).ConfigureAwait(false), "bit.get");
-    }
-
-    public async Task<long> BitSetAsync(string path, long offset, long value, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["offset"] = offset;
-        return TremulaClient.ExpectLong(await CallAsync("bit.set", path, value, opts, ct).ConfigureAwait(false), "bit.set");
-    }
-
-    public async Task<long> BitCountAsync(string path, long? start = null, long? end = null, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (start.HasValue) opts["start"] = start.Value;
-        if (end.HasValue) opts["end"] = end.Value;
-        return TremulaClient.ExpectLong(await CallAsync("bit.count", path, opts: opts.Count > 0 ? opts : null, ct: ct).ConfigureAwait(false), "bit.count");
-    }
-
-    public async Task<long> BitOpAsync(string path, string op, IEnumerable<string> sources, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["op"] = op;
-        opts["sources"] = sources.Select(static s => (object?)s).ToList();
-        return TremulaClient.ExpectLong(await CallAsync("bit.op", path, opts: opts, ct: ct).ConfigureAwait(false), "bit.op");
-    }
-
-    public async Task<Dictionary<string, object?>> IndexCreateAsync(string name, string prefix, string field, CancellationToken ct = default) =>
-        TremulaClient.ExpectMap(await CallAsync("index.create", prefix, opts: new Dictionary<string, object?> { ["name"] = name, ["field"] = field }, ct: ct).ConfigureAwait(false), "index.create");
-
-    public async Task<bool> IndexDropAsync(string name, CancellationToken ct = default) =>
-        TremulaClient.ExpectBool(await CallAsync("index.drop", opts: new Dictionary<string, object?> { ["name"] = name }, ct: ct).ConfigureAwait(false), "index.drop");
-
-    public async Task<List<object?>> IndexListAsync(CancellationToken ct = default) =>
-        TremulaClient.ExpectList(await CallAsync("index.list", ct: ct).ConfigureAwait(false), "index.list");
-
-    public Task<object?> IndexQueryAsync(string name, object? value, bool includeValues = false, string? consistency = null, CancellationToken ct = default)
-    {
-        var opts = TremulaClient.BuildOpts(consistency: consistency) ?? new Dictionary<string, object?>(StringComparer.Ordinal);
-        opts["name"] = name;
-        if (includeValues) opts["include_values"] = true;
-        return CallAsync("index.query", value: value, opts: opts, ct: ct);
     }
 
     // --- Disposal ---
@@ -1171,7 +666,7 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task RepeatUntilDoneAsync(Func<Task> action, CancellationToken ct)
+    private async Task RepeatUntilDoneAsync(Func<Task> action, CancellationToken ct, Func<Exception, bool>? canRepeat = null)
     {
         long? deadline = _writeTimeout.HasValue
             ? Environment.TickCount64 + (long)_writeTimeout.Value.TotalMilliseconds
@@ -1188,7 +683,7 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
             }
             catch (Exception ex) when (IsTemporaryError(ex))
             {
-                if (_closed || ct.IsCancellationRequested || (deadline.HasValue && Environment.TickCount64 > deadline.Value))
+                if (_closed || ct.IsCancellationRequested || canRepeat?.Invoke(ex) == false || (deadline.HasValue && Environment.TickCount64 > deadline.Value))
                     throw;
             }
 
@@ -1526,6 +1021,16 @@ public sealed class TremulaClusterClient : IAsyncDisposable, IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// Rolling back a plugin twice leads back to where it was, so it must not happen again if it may have happened.
+    /// </summary>
+    private static bool CanRepeat(TremulaRequest request, Exception error) =>
+        error is NotSentException ||
+        request.Op != "plugin.attach" ||
+        request.Opts is null ||
+        !request.Opts.TryGetValue("former", out var former) ||
+        former is not true;
 
     private static bool IsTemporaryError(Exception ex) =>
         IsTransientIoError(ex) || (ex is TremulaClientException ce && ce.Code == "TRYAGAIN");

@@ -16,6 +16,7 @@ public sealed class TremulaRequest
         "zset.add", "zset.rem", "zset.incr", "zset.pop_min", "zset.pop_max",
         "stream.add", "stream.trim", "stream.group.create", "stream.group.read", "stream.group.ack",
         "bloom.add", "hll.add", "hll.merge", "ts.add", "bit.set", "bit.op",
+        "call",
     };
 
     public string Op { get; }
@@ -93,12 +94,17 @@ public sealed class TremulaRequest
             Cbor.WriteValue(output, Opts);
     }
 
-    public TremulaRequest WithWriteId(WriteId writeId)
+    public TremulaRequest WithWriteId(WriteId writeId) => WithOption("write_id", writeId.ToValue());
+
+    /// <summary>
+    /// The same request with this option, whatever value it had before.
+    /// </summary>
+    internal TremulaRequest WithOption(string name, object? value)
     {
         var merged = Opts is not null
             ? new Dictionary<string, object?>(Opts, StringComparer.Ordinal)
             : new Dictionary<string, object?>(1, StringComparer.Ordinal);
-        merged["write_id"] = writeId.ToValue();
+        merged[name] = value;
         return new TremulaRequest(Op, Path, Value, merged, PlanBytes);
     }
 }
