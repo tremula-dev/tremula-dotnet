@@ -112,6 +112,37 @@ Session? session = await client.GetAsync<Session>("sessions.s1");
 
 `TremulaMapper.ToValue` and `TremulaMapper.FromValue<T>` support C# positional `record`s, mutable `class`es and `struct`s, nested types, `List<T>` / `IReadOnlyList<T>` / `T[]`, `HashSet<T>` / `ISet<T>` (from Tag 258 `TremulaSet` or list), `Dictionary<string, T>`, `Enum` (string or numeric), `DateTimeOffset` / `DateTime`, `byte[]`, `Nullable<T>`, and numeric conversions.
 
+## Identities
+
+On behalf of somebody who uses the application, for clusters with gates that decide about access:
+
+```csharp
+var ada = client.WithIdentity(new Dictionary<string, object?> { ["user"] = 17 });
+await ada.GetAsync("orders.1"); // throws TremulaClientException with the code DENIED if that isn't for them
+```
+
+The identity can be anything that CBOR has, and only the gates know what it means. All requests of the view have it, including pipelines, batches, and subscriptions, and an `identity` option of a single request doesn't change that. A request without one is from the application itself, so `WithIdentity(null)` throws. The view uses the connection of its client and can't close it. `TremulaClusterClient` has the same.
+
+## Objects and Plugins
+
+```csharp
+// Code REFUSED if the method returned an error
+await client.CallMethodAsync("sales.shoes.reserve", new Dictionary<string, object?> { ["quantity"] = 2 });
+// Would the gates accept what is there already?
+await client.GateCheckAsync("orders");
+```
+
+Attaching a gate, or another component, to objects on all nodes, while they are in use:
+
+```csharp
+var order = await client.PluginPutAsync(File.ReadAllBytes("order.wasm"));
+await client.PluginAttachAsync("orders.*", "order", order, report: true); // only counts what it would refuse
+await client.PluginAttachAsync("orders.*", "order", report: false);       // throws if it would refuse what is there already
+await client.PluginRollBackAsync("orders.*", "order");
+```
+
+`PluginDetachAsync`, `PluginListAsync`, and `PluginPruneAsync` do the rest. The cluster client doesn't repeat `PluginRollBackAsync` after a lost connection, because doing it twice leads back.
+
 ## Building & Testing
 
 ```bash

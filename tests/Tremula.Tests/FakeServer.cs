@@ -1,0 +1,120 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+
+namespace Tremula.Tests;
+
+/// <summary>
+/// Accepts every request, replies with null, and remembers what was on the wire. It is a cluster of one node, too.
+/// </summary>
+internal sealed class FakeServer : IDisposable
+{
+    public enum Failure
+    {
+        TryAgain,
+        Disconnect,
+    }
+
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly ConcurrentBag<TcpClient> _connections = [];
+    private readonly ConcurrentQueue<List<object?>> _requests = new();
+
+    /// <summary>What happens to the next requests, except those for the topology.</summary>
+    public ConcurrentQueue<Failure> Failures { get; } = new();
+
+    public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+    public bool IsEmpty => _requests.IsEmpty;
+
+    public FakeServer()
+    {
+        _listener.Start();
+        _ = AcceptAsync();
+    }
+
+    public List<List<object?>> Take()
+    {
+        var taken = new List<List<object?>>();
+        while (_requests.TryDequeue(out var request))
+            taken.Add(request);
+        return taken;
+    }
+
+    public static Dictionary<string, object?> Opts(List<object?> request) =>
+        request.Count > 3 ? (Dictionary<string, object?>)request[3]! : [];
+
+    private async Task AcceptAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                var connection = await _listener.AcceptTcpClientAsync();
+                _connections.Add(connection);
+                _ = Task.Run(() => ServeAsync(connection));
+            }
+        }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task ServeAsync(TcpClient connection)
+    {
+        try
+        {
+            var stream = connection.GetStream();
+            while (true)
+            {
+                var frame = await Frame.ReadAsync(stream);
+                var request = (List<object?>)Cbor.Decode(frame.Payload)!;
+                bool isOurs = request.Count == 1 && (string)request[0]! == "cluster.topology";
+                Failure? failure = null;
+                if (!isOurs)
+                {
+                    if (Failures.TryDequeue(out var next)) failure = next;
+                    _requests.Enqueue(request);
+                }
+                if (failure == Failure.Disconnect)
+                {
+                    connection.Close();
+                    return;
+                }
+                if ((frame.Flags & FrameFlags.NoReply) != 0)
+                    continue;
+
+                using var reply = new MemoryStream();
+                if (failure == Failure.TryAgain)
+                    Frame.WriteFrame(reply, FrameType.Error, FrameFlags.None, frame.Id, Cbor.EncodeError(new TremulaClientException("TRYAGAIN", "later")));
+                else
+                    Frame.WriteFrame(reply, FrameType.Response, FrameFlags.None, frame.Id, Cbor.Encode(isOurs ? Topology() : null));
+                await stream.WriteAsync(reply.ToArray());
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            // Somebody has closed the connection.
+        }
+    }
+
+    private Dictionary<string, object?> Topology() => new()
+    {
+        ["epoch"] = 1L,
+        ["slot_count"] = 16L,
+        ["default_depth"] = 1L,
+        ["rules"] = new Dictionary<string, object?>(),
+        ["nodes"] = new Dictionary<string, object?>
+        {
+            ["n1"] = new Dictionary<string, object?> { ["name"] = "n1", ["host"] = "127.0.0.1", ["port"] = (long)Port },
+        },
+        ["slots"] = Enumerable.Range(0, 16)
+            .Select(object? (_) => new Dictionary<string, object?> { ["primary"] = "n1", ["in_sync"] = new List<object?>() })
+            .ToList(),
+    };
+
+    public void Dispose()
+    {
+        _listener.Stop();
+        foreach (var connection in _connections)
+            connection.Dispose();
+    }
+}

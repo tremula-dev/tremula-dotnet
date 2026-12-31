@@ -1,0 +1,218 @@
+using System.Reflection;
+using Xunit;
+
+namespace Tremula.Tests;
+
+public sealed class IdentityTests : IAsyncLifetime
+{
+    private static readonly Dictionary<string, object?> Ann = new() { ["user"] = 17L };
+
+    /// <summary>A request with an identity of its own, which must not get through.</summary>
+    private static readonly TremulaRequest Other = new("get", "a.b", opts: new Dictionary<string, object?> { ["identity"] = "eve" });
+
+    private readonly FakeServer _server = new();
+    private TremulaClient _client = null!;
+    private TremulaClusterClient _cluster = null!;
+
+    public async Task InitializeAsync()
+    {
+        _client = await TremulaClient.ConnectAsync("127.0.0.1", _server.Port);
+        _cluster = await TremulaClusterClient.ConnectAsync("127.0.0.1", _server.Port);
+    }
+
+    public async Task DisposeAsync()
+    {
+        await _client.DisposeAsync();
+        await _cluster.DisposeAsync();
+        _server.Dispose();
+    }
+
+    [Fact]
+    public async Task EveryMethodOfAViewSendsTheIdentity()
+    {
+        Assert.True(await CallAllAsync(_client.WithIdentity(Ann)) > 100);
+        Assert.True(await CallAllAsync(_cluster.WithIdentity(Ann)) > 90);
+    }
+
+    /// <summary>Calls all that there is, so that this fails for a new operation that forgets the identity.</summary>
+    private async Task<int> CallAllAsync(object view)
+    {
+        int count = 0;
+        foreach (var found in view.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (found.DeclaringType == typeof(object) || found.Name == "UnsubscribeAsync")
+                continue;
+            var method = found.IsGenericMethodDefinition ? found.MakeGenericMethod(typeof(string)) : found;
+            var arguments = method.GetParameters().Select(Argument).ToArray();
+            try
+            {
+                await (Task)method.Invoke(view, arguments)!;
+            }
+            catch (TremulaProtocolException)
+            {
+                // The fake server only replies with null, which many operations don't expect.
+            }
+            for (int i = 0; i < 5000 && _server.IsEmpty; i++)
+                await Task.Delay(1);
+            var sent = _server.Take();
+            Assert.True(sent.Count > 0, $"{method} sent nothing");
+            foreach (var request in sent)
+                Assert.Equal(Ann, FakeServer.Opts(request).GetValueOrDefault("identity"));
+            count++;
+        }
+        return count;
+    }
+
+    private static object? Argument(ParameterInfo parameter)
+    {
+        var type = parameter.ParameterType;
+        if (type == typeof(string)) return "a.b";
+        if (type == typeof(IDictionary<string, object?>)) return new Dictionary<string, object?> { ["identity"] = "eve" };
+        if (type == typeof(CancellationToken)) return CancellationToken.None;
+        if (type == typeof(TremulaRequest)) return Other;
+        if (type.IsAssignableFrom(typeof(List<TremulaRequest>)) && type != typeof(object)
+            && type.GenericTypeArguments is [var item] && item == typeof(TremulaRequest)) return new List<TremulaRequest> { Other };
+        if (type == typeof(byte[])) return new byte[] { 0x50, 0x48, 0, 0, 0, 1 };
+        if (parameter.HasDefaultValue) return parameter.DefaultValue;
+        if (type == typeof(int)) return 1;
+        if (type == typeof(long)) return 1L;
+        if (type == typeof(double)) return 1.0;
+        if (type == typeof(object)) return "value";
+        if (type == typeof(IEnumerable<object?>)) return new List<object?> { "x" };
+        if (type == typeof(IEnumerable<string>)) return new List<string> { "a.c" };
+        if (type == typeof(IEnumerable<(object?, double)>)) return new List<(object?, double)> { ("x", 1.0) };
+        throw new InvalidOperationException($"What to pass as {parameter}?");
+    }
+
+    [Fact]
+    public async Task ABatchHasTheIdentityAsAWhole()
+    {
+        foreach (TremulaOperations view in new TremulaOperations[] { _client.WithIdentity("ann"), _cluster.WithIdentity("ann") })
+        {
+            await Assert.ThrowsAsync<TremulaProtocolException>(() => view.BatchAsync([new("set", "a.b", 1L), new("get", "a.b")]));
+            var sent = Assert.Single(_server.Take());
+            Assert.Equal("ann", FakeServer.Opts(sent)["identity"]);
+            Assert.Equal(new List<object?> { new List<object?> { "set", "a.b", 1L }, new List<object?> { "get", "a.b" } }, sent[2]);
+        }
+    }
+
+    [Fact]
+    public void NobodyIsRefused()
+    {
+        Assert.Throws<ArgumentNullException>(() => _client.WithIdentity(null!));
+        Assert.Throws<ArgumentNullException>(() => _cluster.WithIdentity(null!));
+        Assert.Throws<ArgumentNullException>(() => _client.WithIdentity((int?)null!));
+        foreach (var nobody in new[] { DBNull.Value, new object(), default(System.Text.Json.JsonElement) })
+        {
+            Assert.Throws<TremulaProtocolException>(() => _client.WithIdentity(nobody));
+            Assert.Throws<TremulaProtocolException>(() => _cluster.WithIdentity(nobody));
+        }
+    }
+
+    [Fact]
+    public async Task FalsyIdentitiesAreSomebody()
+    {
+        foreach (var value in new object[] { false, 0L, "", new List<object?>(), new Dictionary<string, object?>() })
+        {
+            await _client.WithIdentity(value).GetAsync("a");
+            Assert.Equal(value, FakeServer.Opts(Assert.Single(_server.Take()))["identity"]);
+        }
+    }
+
+    [Fact]
+    public async Task TheIdentityCannotChangeAfterwards()
+    {
+        var user = new Dictionary<string, object?> { ["role"] = "reader" };
+        var view = _client.WithIdentity(user);
+        user["role"] = "admin";
+        await view.GetAsync("a");
+        Assert.Equal(new Dictionary<string, object?> { ["role"] = "reader" }, FakeServer.Opts(Assert.Single(_server.Take()))["identity"]);
+    }
+
+    [Fact]
+    public async Task TheClientItselfStaysTheApplication()
+    {
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(i => Task.Run(async () =>
+        {
+            TremulaOperations app = i % 2 == 0 ? _client : _cluster;
+            TremulaOperations view = i % 2 == 0 ? _client.WithIdentity($"u{i}") : _cluster.WithIdentity($"u{i}");
+            for (int j = 0; j < 100; j++)
+            {
+                await app.GetAsync("app.x");
+                await view.GetAsync($"u{i}.x");
+            }
+        })));
+        var sent = _server.Take();
+        Assert.Equal(1600, sent.Count);
+        foreach (var request in sent)
+        {
+            var root = ((string)request[1]!).Split('.')[0];
+            Assert.Equal(root == "app" ? null : root, FakeServer.Opts(request).GetValueOrDefault("identity"));
+        }
+    }
+
+    [Fact]
+    public async Task RepeatedRequestsKeepIdentityAndWriteId()
+    {
+        var view = _cluster.WithIdentity(Ann);
+        foreach (var failure in Enum.GetValues<FakeServer.Failure>())
+        {
+            _server.Failures.Enqueue(failure);
+            await view.CallMethodAsync("sales.shoes.reserve", new Dictionary<string, object?> { ["quantity"] = 2L });
+            var sent = _server.Take();
+            Assert.Equal(2, sent.Count);
+            Assert.Equal(sent[0], sent[1]);
+            Assert.Equal(Ann, FakeServer.Opts(sent[1])["identity"]);
+            Assert.NotNull(FakeServer.Opts(sent[1])["write_id"]);
+
+            _server.Failures.Enqueue(failure);
+            await view.PipelineAsync([new("get", "a"), new("call", "b.run")]);
+            foreach (var request in _server.Take())
+            {
+                Assert.Equal(Ann, FakeServer.Opts(request)["identity"]);
+                Assert.Equal((string)request[0]! == "call", FakeServer.Opts(request).ContainsKey("write_id"));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ARollBackIsNotRepeated()
+    {
+        var rollBack = new TremulaRequest("plugin.attach", opts: new Dictionary<string, object?> { ["pattern"] = "a.*", ["name"] = "g", ["former"] = true });
+        foreach (var failure in Enum.GetValues<FakeServer.Failure>())
+        {
+            _server.Failures.Enqueue(failure);
+            await Assert.ThrowsAnyAsync<Exception>(() => _cluster.PluginRollBackAsync("a.*", "g"));
+            Assert.Single(_server.Take());
+            _server.Failures.Enqueue(failure);
+            await Assert.ThrowsAnyAsync<Exception>(() => _cluster.PipelineAsync([rollBack]));
+            Assert.Single(_server.Take());
+
+            _server.Failures.Enqueue(failure);
+            await Assert.ThrowsAsync<TremulaProtocolException>(() => _cluster.PluginAttachAsync("a.*", "g"));
+            Assert.Equal(2, _server.Take().Count);
+        }
+    }
+
+    [Fact]
+    public async Task OnlyWhatIsGivenIsSent()
+    {
+        await Assert.ThrowsAsync<TremulaProtocolException>(() => _client.PluginAttachAsync("a.*", "g"));
+        Assert.Equal(new Dictionary<string, object?> { ["pattern"] = "a.*", ["name"] = "g" }, FakeServer.Opts(Assert.Single(_server.Take())));
+        await Assert.ThrowsAsync<TremulaProtocolException>(() => _client.PluginAttachAsync("a.*", "g", "c", "s", report: false, instructions: 5, isolated: false, force: true));
+        Assert.Equal(new Dictionary<string, object?>
+        {
+            ["pattern"] = "a.*",
+            ["name"] = "g",
+            ["component"] = "c",
+            ["settings"] = "s",
+            ["mode"] = "enforce",
+            ["instructions"] = 5L,
+            ["isolated"] = false,
+            ["force"] = true,
+        }, FakeServer.Opts(Assert.Single(_server.Take())));
+
+        await _client.CallMethodAsync("a.run");
+        Assert.Equal(["call", "a.run"], Assert.Single(_server.Take()));
+    }
+}
