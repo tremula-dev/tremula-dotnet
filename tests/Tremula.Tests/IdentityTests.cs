@@ -194,6 +194,71 @@ public sealed class IdentityTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task AnAnsweredRollBackIsKeptWhileTheOthersAreRepeated()
+    {
+        var rollBack = new TremulaRequest("plugin.attach", value: "done", opts: new Dictionary<string, object?> { ["former"] = true });
+        var set = new TremulaRequest("set", "a", 1L);
+        const FakeServer.Failure tryAgain = FakeServer.Failure.TryAgain;
+        void Fail(params FakeServer.Failure?[] failures)
+        {
+            foreach (var failure in failures) _server.Failures.Enqueue(failure);
+        }
+        string[] TakeOps() => _server.Take().Select(request => (string)request[0]!).ToArray();
+
+        foreach (var failure in Enum.GetValues<FakeServer.Failure>())
+        {
+            Fail(null, failure);
+            Assert.Equal(["done", null], await _cluster.PipelineAsync([rollBack, set]));
+            Assert.Equal(["plugin.attach", "set", "set"], TakeOps());
+        }
+        Fail(tryAgain, null);
+        Assert.Equal([null, "done"], await _cluster.PipelineAsync([set, rollBack]));
+        Assert.Equal(["set", "plugin.attach", "set"], TakeOps());
+
+        // Its own error is final, whatever happens to the others.
+        foreach (var other in new FakeServer.Failure?[] { null, tryAgain })
+        {
+            Fail(tryAgain, other);
+            await Assert.ThrowsAsync<TremulaClientException>(() => _cluster.PipelineAsync([rollBack, set]));
+            Assert.Equal(["plugin.attach", "set"], TakeOps());
+            Fail(other, tryAgain);
+            await Assert.ThrowsAsync<TremulaClientException>(() => _cluster.PipelineAsync([set, rollBack]));
+            Assert.Equal(["set", "plugin.attach"], TakeOps());
+        }
+
+        // It wasn't sent the first time.
+        Fail(tryAgain);
+        var results = await _cluster.PipelineAsync([.. Enumerable.Repeat(set, TremulaClient.MaxPipelineBatch), rollBack]);
+        Assert.Equal("done", results[^1]);
+        Assert.Single(TakeOps(), "plugin.attach");
+    }
+
+    [Fact]
+    public async Task NothingConnectsAgainAfterClose()
+    {
+        Func<TremulaClusterClient, Task>[] all =
+        [
+            c => c.CallAsync(new TremulaRequest("get", "a")),
+            c => c.CallAsync(new TremulaRequest("set", "a", 1L)),
+            c => c.PipelineAsync([new("get", "a"), new("set", "a", 1L)]),
+            c => c.RefreshAsync(),
+        ];
+        foreach (var action in all[..3])
+        {
+            var closing = await TremulaClusterClient.ConnectAsync("127.0.0.1", _server.Port);
+            await closing.CallAsync(new TremulaRequest("get", "a"));
+            int before = _server.ConnectionCount;
+            _server.Hooks.Enqueue(closing.Dispose);
+            _server.Failures.Enqueue(FakeServer.Failure.TryAgain);
+            await Assert.ThrowsAnyAsync<Exception>(() => action(closing));
+            foreach (var later in all)
+                await Assert.ThrowsAnyAsync<Exception>(() => later(closing));
+            await Task.Delay(100);
+            Assert.Equal(before, _server.ConnectionCount);
+        }
+    }
+
     /// <summary>The other node certainly hasn't got its request, but that says nothing about the roll back.</summary>
     [Fact]
     public async Task ARollBackIsNotRepeatedBecauseOfAnotherNode()

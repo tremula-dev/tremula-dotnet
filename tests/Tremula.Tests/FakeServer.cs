@@ -5,7 +5,7 @@ using System.Net.Sockets;
 namespace Tremula.Tests;
 
 /// <summary>
-/// Accepts every request, replies with null, and remembers what was on the wire. It is a cluster of one node, too.
+/// Accepts every request, replies with null (or its value to plugin.attach), and remembers what was on the wire. It is a cluster of one node, too.
 /// </summary>
 internal sealed class FakeServer : IDisposable
 {
@@ -20,7 +20,12 @@ internal sealed class FakeServer : IDisposable
     private readonly ConcurrentQueue<List<object?>> _requests = new();
 
     /// <summary>What happens to the next requests, except those for the topology.</summary>
-    public ConcurrentQueue<Failure> Failures { get; } = new();
+    public ConcurrentQueue<Failure?> Failures { get; } = new();
+
+    /// <summary>Runs before the next reply.</summary>
+    public ConcurrentQueue<Action> Hooks { get; } = new();
+
+    public int ConnectionCount => _connections.Count;
 
     /// <summary>All nodes of the cluster, which have every other slot.</summary>
     public FakeServer[] Nodes { get; set; }
@@ -77,6 +82,7 @@ internal sealed class FakeServer : IDisposable
                 {
                     if (Failures.TryDequeue(out var next)) failure = next;
                     _requests.Enqueue(request);
+                    if (Hooks.TryDequeue(out var hook)) hook();
                 }
                 if (failure == Failure.Disconnect)
                 {
@@ -90,7 +96,7 @@ internal sealed class FakeServer : IDisposable
                 if (failure == Failure.TryAgain)
                     Frame.WriteFrame(reply, FrameType.Error, FrameFlags.None, frame.Id, Cbor.EncodeError(new TremulaClientException("TRYAGAIN", "later")));
                 else
-                    Frame.WriteFrame(reply, FrameType.Response, FrameFlags.None, frame.Id, Cbor.Encode(isOurs ? Topology() : null));
+                    Frame.WriteFrame(reply, FrameType.Response, FrameFlags.None, frame.Id, Cbor.Encode(isOurs ? Topology() : Answer(request)));
                 await stream.WriteAsync(reply.ToArray());
             }
         }
@@ -99,6 +105,9 @@ internal sealed class FakeServer : IDisposable
             // Somebody has closed the connection.
         }
     }
+
+    private static object? Answer(List<object?> request) =>
+        (string)request[0]! == "plugin.attach" && request.Count > 2 ? request[2] : null;
 
     private Dictionary<string, object?> Topology() => new()
     {

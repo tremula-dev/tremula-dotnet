@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography.X509Certificates;
 
 namespace Tremula;
@@ -31,8 +32,8 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
     {
         public ushort BaseId { get; }
         public int Count { get; }
-        public Frame[] Frames { get; }
-        public TaskCompletionSource<Frame[]> Completion { get; } =
+        public Frame?[] Frames { get; }
+        public TaskCompletionSource Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private int _remaining;
@@ -41,7 +42,7 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         {
             BaseId = baseId;
             Count = count;
-            Frames = new Frame[count];
+            Frames = new Frame?[count];
             _remaining = count;
         }
 
@@ -56,7 +57,7 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
             Frames[frame.Id - BaseId] = frame;
             if (--_remaining == 0)
             {
-                Completion.TrySetResult(Frames);
+                Completion.TrySetResult();
                 return true;
             }
             return false;
@@ -229,14 +230,35 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
     public override async Task<List<object?>> PipelineAsync(IReadOnlyList<TremulaRequest> requests, CancellationToken ct = default)
     {
         var results = new List<object?>(requests.Count);
-        if (requests.Count == 0)
-            return results;
-
-        int offset = 0;
-        while (offset < requests.Count)
+        foreach (var (value, error) in await PipelineOutcomesAsync(requests, ct).ConfigureAwait(false))
         {
+            // The requests before this one were sent.
+            if (error is NotSentException && results.Count > 0)
+                throw new IOException($"Pipeline was interrupted: {error.Message}", error);
+            if (error is not null)
+                ExceptionDispatchInfo.Throw(error);
+            results.Add(value);
+        }
+        return results;
+    }
+
+    /// <summary>What came of one request of a pipeline: a value, or its own error.</summary>
+    internal readonly record struct Outcome(object? Value, Exception? Error);
+
+    /// <summary>
+    /// Like <see cref="PipelineAsync"/>, but tells the requests that were answered from those that failed, and from those
+    /// that certainly weren't sent, which have a <see cref="NotSentException"/>.
+    /// </summary>
+    internal async Task<List<Outcome>> PipelineOutcomesAsync(IReadOnlyList<TremulaRequest> requests, CancellationToken ct)
+    {
+        var outcomes = new List<Outcome>(requests.Count);
+        Exception? failure = null;
+        while (failure is null && outcomes.Count < requests.Count)
+        {
+            int offset = outcomes.Count;
             int count = Math.Min(MaxPipelineBatch, requests.Count - offset);
             PipelineBatch? batch = null;
+            Exception? interruption = null;
             try
             {
                 ushort baseId = Register(count, id =>
@@ -244,31 +266,50 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
                     batch = new PipelineBatch(id, count);
                     _batches.Add(batch);
                 });
-                await WriteRequestsAsync(baseId, FrameFlags.None, requests, offset, count, ct).ConfigureAwait(false);
-            }
-            catch (NotSentException ex) when (offset > 0)
-            {
-                // The requests before these were sent.
-                throw new IOException($"Pipeline was interrupted: {ex.Message}", ex);
-            }
-            catch (Exception) when (batch is null)
-            {
-                throw;
+                try
+                {
+                    await WriteRequestsAsync(baseId, FrameFlags.None, requests, offset, count, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    ShutDown($"Pipeline was interrupted: {ex.Message}", ex);
+                    throw;
+                }
+                await batch!.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                ShutDown($"Pipeline was interrupted: {ex.Message}", ex);
-                throw;
+                interruption = ex;
             }
 
-            var frames = await batch!.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
-            for (int i = 0; i < frames.Length; i++)
-                results.Add(UnwrapFrame(frames[i]));
-
-            offset += count;
+            for (int i = 0; i < count; i++)
+            {
+                Outcome outcome;
+                if (batch?.Frames[i] is { } frame)
+                {
+                    try
+                    {
+                        outcome = new Outcome(UnwrapFrame(frame), null);
+                    }
+                    catch (Exception ex)
+                    {
+                        outcome = new Outcome(null, ex);
+                    }
+                }
+                else
+                {
+                    outcome = new Outcome(null, interruption);
+                }
+                failure ??= outcome.Error;
+                outcomes.Add(outcome);
+            }
+            // Also if everything was answered just before.
+            failure ??= interruption;
         }
 
-        return results;
+        while (outcomes.Count < requests.Count)
+            outcomes.Add(new Outcome(null, new NotSentException($"A request before this one failed: {failure!.Message}", failure)));
+        return outcomes;
     }
 
     // --- Live Push Subscriptions ---
