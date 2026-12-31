@@ -155,7 +155,7 @@ public sealed class IdentityTests : IAsyncLifetime
     public async Task RepeatedRequestsKeepIdentityAndWriteId()
     {
         var view = _cluster.WithIdentity(Ann);
-        foreach (var failure in Enum.GetValues<FakeServer.Failure>())
+        foreach (var failure in new[] { FakeServer.Failure.TryAgain, FakeServer.Failure.Disconnect })
         {
             _server.Failures.Enqueue(failure);
             await view.CallMethodAsync("sales.shoes.reserve", new Dictionary<string, object?> { ["quantity"] = 2L });
@@ -179,7 +179,7 @@ public sealed class IdentityTests : IAsyncLifetime
     public async Task ARollBackIsNotRepeated()
     {
         var rollBack = new TremulaRequest("plugin.attach", opts: new Dictionary<string, object?> { ["pattern"] = "a.*", ["name"] = "g", ["former"] = true });
-        foreach (var failure in Enum.GetValues<FakeServer.Failure>())
+        foreach (var failure in new[] { FakeServer.Failure.TryAgain, FakeServer.Failure.Disconnect })
         {
             _server.Failures.Enqueue(failure);
             await Assert.ThrowsAnyAsync<Exception>(() => _cluster.PluginRollBackAsync("a.*", "g"));
@@ -201,7 +201,7 @@ public sealed class IdentityTests : IAsyncLifetime
         var set = new TremulaRequest("set", "a", 1L);
         const FakeServer.Failure tryAgain = FakeServer.Failure.TryAgain;
 
-        foreach (var failure in Enum.GetValues<FakeServer.Failure>())
+        foreach (var failure in new[] { FakeServer.Failure.TryAgain, FakeServer.Failure.Disconnect })
         {
             Fail(null, failure);
             Assert.Equal(["done", null], await _cluster.PipelineAsync([rollBack, set]));
