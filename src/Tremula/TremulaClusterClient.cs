@@ -90,6 +90,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         private readonly RemoteCertificateValidationCallback? _certCallback;
         private readonly ConcurrentDictionary<string, Lazy<Task<TremulaClient>>> _clients = new(StringComparer.Ordinal);
         private readonly object _lock = new();
+        private volatile bool _closed;
 
         public PeerPool(
             string? token,
@@ -110,6 +111,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                 Lazy<Task<TremulaClient>> lazy;
                 lock (_lock)
                 {
+                    ThrowIfClosed();
                     if (!_clients.TryGetValue(node.Id, out lazy!))
                     {
                         lazy = new Lazy<Task<TremulaClient>>(() => ConnectPeerAsync(node));
@@ -137,7 +139,8 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
 
         private async Task<TremulaClient> ConnectPeerAsync(TremulaNodeInfo node)
         {
-            return await TremulaClient.ConnectAsync(
+            ThrowIfClosed();
+            var client = await TremulaClient.ConnectAsync(
                 host: node.Host,
                 port: node.Port,
                 token: _token,
@@ -146,6 +149,18 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                 customCaCertificates: _customCa,
                 certificateValidationCallback: _certCallback,
                 connectTimeout: TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            if (_closed)
+            {
+                client.Dispose();
+                ThrowIfClosed();
+            }
+            return client;
+        }
+
+        private void ThrowIfClosed()
+        {
+            if (_closed)
+                throw new NotSentException("Cluster client is closed");
         }
 
         private void RemoveIfSame(string nodeId, Lazy<Task<TremulaClient>> expected)
@@ -177,6 +192,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
             List<Lazy<Task<TremulaClient>>> toClose;
             lock (_lock)
             {
+                _closed = true;
                 toClose = [.. _clients.Values];
                 _clients.Clear();
             }
@@ -379,10 +395,10 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                 var node = SelectTarget(snap, request, slot, isWrite: false);
                 return await SendToAsync(node, c => c.CallAsync(request, ct: ct), ct).ConfigureAwait(false);
             }
-            catch (TremulaClientException ex) when (ex.Code == "TRYAGAIN" && attempts < ReadAttempts && CanRepeat(request, ex))
+            catch (TremulaClientException ex) when (ex.Code == "TRYAGAIN" && attempts < ReadAttempts && !_closed && CanRepeat(request, ex))
             {
             }
-            catch (Exception ex) when (IsTransientIoError(ex) && attempts < ReadAttempts && CanRepeat(request, ex))
+            catch (Exception ex) when (IsTransientIoError(ex) && attempts < ReadAttempts && !_closed && CanRepeat(request, ex))
             {
             }
 
@@ -518,53 +534,30 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         Exception? temporary = null;
         Exception? finalError = null;
 
-        if (groups.Count == 1)
-        {
-            var kv = groups.First();
-            var batch = kv.Value.Select(idx => requests[idx]).ToList();
-            var (groupResult, error) = await RunGroupAsync(kv.Key, batch, ct).ConfigureAwait(false);
-            if (groupResult is not null)
-            {
-                for (int i = 0; i < kv.Value.Count; i++)
-                    results[kv.Value[i]] = groupResult[i];
-            }
-            else if (error is not null && CanRepeatAll(batch, error))
-            {
-                temporary = error;
-                failed.AddRange(kv.Value);
-            }
-            else
-            {
-                finalError = error;
-            }
-        }
-        else
-        {
-            var tasks = groups.Select(async kv =>
-            {
-                var batch = kv.Value.Select(idx => requests[idx]).ToList();
-                var (groupResult, error) = await RunGroupAsync(kv.Key, batch, ct).ConfigureAwait(false);
-                return (Indices: kv.Value, Result: groupResult, Error: error);
-            }).ToArray();
+        var tasks = groups.Select(async kv => (
+            Indices: kv.Value,
+            Outcomes: await RunGroupAsync(kv.Key, kv.Value.Select(idx => requests[idx]).ToList(), ct).ConfigureAwait(false))).ToArray();
 
-            var outcomes = await Task.WhenAll(tasks).ConfigureAwait(false);
-            foreach (var outcome in outcomes)
+        foreach (var (group, outcomes) in await Task.WhenAll(tasks).ConfigureAwait(false))
+        {
+            var error = FirstError(outcomes);
+            var groupFinal = error is not null && !IsTemporaryError(error) ? error : null;
+            for (int i = 0; i < group.Count; i++)
             {
-                if (outcome.Result is not null)
-                {
-                    for (int i = 0; i < outcome.Indices.Count; i++)
-                        results[outcome.Indices[i]] = outcome.Result[i];
-                }
-                else if (outcome.Error is not null && CanRepeatAll(outcome.Indices.Select(idx => requests[idx]), outcome.Error))
-                {
-                    temporary = outcome.Error;
-                    failed.AddRange(outcome.Indices);
-                }
-                else if (outcome.Error is not null)
-                {
-                    finalError ??= outcome.Error;
-                }
+                var request = requests[group[i]];
+                var outcome = outcomes[i];
+                if (error is null || (outcome.Error is null && RollsBack(request)))
+                    results[group[i]] = outcome.Value;
+                else if (outcome.Error is null || CanRepeat(request, outcome.Error))
+                    failed.Add(group[i]); // What was answered is repeated, too, so that the order within a slot stays the same.
+                else
+                    groupFinal ??= outcome.Error;
             }
+
+            if (groupFinal is null)
+                temporary = error ?? temporary;
+            else
+                finalError ??= groupFinal;
         }
 
         long now = Environment.TickCount64;
@@ -632,21 +625,26 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         return groups;
     }
 
-    private async Task<(List<object?>? Result, Exception? Error)> RunGroupAsync(
+    private async Task<List<TremulaClient.Outcome>> RunGroupAsync(
         TremulaNodeInfo node,
         List<TremulaRequest> batch,
         CancellationToken ct)
     {
         try
         {
-            var res = await SendToAsync(node, c => c.PipelineAsync(batch, ct), ct).ConfigureAwait(false);
-            return (res, null);
+            var outcomes = await SendToAsync(node, c => c.PipelineOutcomesAsync(batch, ct), ct).ConfigureAwait(false);
+            if (FirstError(outcomes) is { } error && IsTransientIoError(error))
+                _failedNodes[node.Id] = Environment.TickCount64;
+            return outcomes;
         }
         catch (Exception ex)
         {
-            return (null, ex);
+            return Enumerable.Repeat(new TremulaClient.Outcome(null, ex), batch.Count).ToList();
         }
     }
+
+    private static Exception? FirstError(List<TremulaClient.Outcome> outcomes) =>
+        outcomes.Find(outcome => outcome.Error is not null).Error;
 
     private async Task<T> SendToAsync<T>(TremulaNodeInfo node, Func<TremulaClient, Task<T>> action, CancellationToken ct)
     {
@@ -1025,21 +1023,17 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
     }
 
     /// <summary>
-    /// Whether requests that were sent together can be repeated after their own error, not that of other requests.
-    /// </summary>
-    private static bool CanRepeatAll(IEnumerable<TremulaRequest> requests, Exception error) =>
-        IsTemporaryError(error) && requests.All(request => CanRepeat(request, error));
-
-    /// <summary>
     /// Rolling back a plugin twice leads back to where it was, so it must not be sent again if it may have been sent. After
     /// <c>TRYAGAIN</c>, it isn't known either whether it has happened.
     /// </summary>
     private static bool CanRepeat(TremulaRequest request, Exception error) =>
-        error is NotSentException ||
-        request.Op != "plugin.attach" ||
-        request.Opts is null ||
-        !request.Opts.TryGetValue("former", out var former) ||
-        former is not true;
+        error is NotSentException || !RollsBack(request);
+
+    private static bool RollsBack(TremulaRequest request) =>
+        request.Op == "plugin.attach" &&
+        request.Opts is not null &&
+        request.Opts.TryGetValue("former", out var former) &&
+        former is true;
 
     private static bool IsTemporaryError(Exception ex) =>
         IsTransientIoError(ex) || (ex is TremulaClientException ce && ce.Code == "TRYAGAIN");
