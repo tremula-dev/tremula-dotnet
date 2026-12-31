@@ -115,7 +115,14 @@ public sealed class ClusterIntegrationTests
             Assert.Equal(140L, route["slot"]);
             Assert.NotNull(await cluster.ShardStatsAsync());
             Assert.True(await cluster.ShardSetDepthAsync("customns", 2));
-            Assert.True(await cluster.ShardDelDepthAsync("customns"));
+            // It can go to another node, which doesn't know the rule yet.
+            bool isDeleted = false;
+            for (int i = 0; !isDeleted && i < 100; i++)
+            {
+                isDeleted = await cluster.ShardDelDepthAsync("customns");
+                if (!isDeleted) await Task.Delay(50);
+            }
+            Assert.True(isDeleted);
 
             // Data structures & atomic ops via TremulaClusterClient
             Assert.True(await cluster.ToggleAsync("sessions.s1.flag", consistency: "durable"));
