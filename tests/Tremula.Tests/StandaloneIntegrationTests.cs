@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
 using Xunit;
 
@@ -8,7 +9,11 @@ namespace Tremula.Tests;
 
 internal static class TestServerHelper
 {
-    public const string DefaultBinaryPath = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula";
+    // The server is expected in a checkout next to this one.
+    public static readonly string DefaultBinaryPath =
+        Path.GetFullPath(Path.Combine(SourceDirectory(), "../../../tremula/bin/tremula"));
+
+    private static string SourceDirectory([CallerFilePath] string file = "") => Path.GetDirectoryName(file)!;
 
     public static string? ResolveBinary()
     {

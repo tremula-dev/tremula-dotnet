@@ -1,6 +1,6 @@
 # Tremula .NET Client (`Tremula`)
 
-Official .NET (C#) client library for [Tremula](https://github.com/stephenbelanger/tremula) — a multiplexed binary CBOR client and topology-aware cluster client with **zero runtime NuGet dependencies** (BCL only).
+Official .NET (C#) client library for [Tremula](https://github.com/tremula-dev/tremula) — a multiplexed binary CBOR client and topology-aware cluster client with **zero runtime NuGet dependencies** (BCL only).
 
 ## Features
 
