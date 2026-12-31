@@ -255,6 +255,24 @@ public sealed class IdentityTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task ThePluginRequestsOfAPipelineGoToOneNodeInTheirOrder()
+    {
+        using var other = new FakeServer();
+        _server.Nodes = other.Nodes = [_server, other];
+        await using var two = await TremulaClusterClient.ConnectAsync("127.0.0.1", _server.Port);
+        string[] ops = ["plugin.put", "plugin.attach", "plugin.detach", "plugin.list", "plugin.prune"];
+        var requests = Enumerable.Range(0, 20).SelectMany(i => new TremulaRequest[]
+        {
+            new(ops[i % ops.Length], value: (long)i),
+            new("get", KeyOf(two, i % 2)),
+        }).ToList();
+        await two.PipelineAsync(requests);
+        var sent = _server.Nodes.Select(node => node.Take().Where(request => ((string)request[0]!).StartsWith("plugin.")).ToList())
+            .Where(ofNode => ofNode.Count > 0).ToList();
+        Assert.Equal(Enumerable.Range(0, 20).Select(i => (object?)(long)i), Assert.Single(sent).Select(request => request[2]));
+    }
+
     private void Fail(params FakeServer.Failure?[] failures)
     {
         foreach (var failure in failures) _server.Failures.Enqueue(failure);
