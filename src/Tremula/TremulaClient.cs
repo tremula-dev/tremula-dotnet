@@ -237,15 +237,23 @@ public sealed class TremulaClient : TremulaConnection, IAsyncDisposable, IDispos
         {
             int count = Math.Min(MaxPipelineBatch, requests.Count - offset);
             PipelineBatch? batch = null;
-            ushort baseId = Register(count, id =>
-            {
-                batch = new PipelineBatch(id, count);
-                _batches.Add(batch);
-            });
-
             try
             {
+                ushort baseId = Register(count, id =>
+                {
+                    batch = new PipelineBatch(id, count);
+                    _batches.Add(batch);
+                });
                 await WriteRequestsAsync(baseId, FrameFlags.None, requests, offset, count, ct).ConfigureAwait(false);
+            }
+            catch (NotSentException ex) when (offset > 0)
+            {
+                // The requests before these were sent.
+                throw new IOException($"Pipeline was interrupted: {ex.Message}", ex);
+            }
+            catch (Exception) when (batch is null)
+            {
+                throw;
             }
             catch (Exception ex)
             {
