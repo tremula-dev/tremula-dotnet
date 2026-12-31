@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
@@ -409,6 +410,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         try
         {
             var remaining = Enumerable.Range(0, requests.Count).ToList();
+            Exception? finalError = null;
             await RepeatUntilDoneAsync(async () =>
             {
                 var curSnap = _snapshot;
@@ -424,12 +426,15 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                         curSlots[i] = SlotOf(requests[i], curSnap.Router);
                 }
 
-                var (failed, tempError) = await RunGroupsAsync(curSnap, identified, curSlots, remaining, results, ct).ConfigureAwait(false);
+                (var failed, var tempError, finalError) = await RunGroupsAsync(curSnap, identified, curSlots, remaining, results, ct).ConfigureAwait(false);
                 remaining = failed;
-                if (tempError is not null)
+                if (finalError is null && tempError is not null)
                     throw tempError;
-            }, ct, ex => remaining.All(i => CanRepeat(requests[i], ex))).ConfigureAwait(false);
+            }, ct).ConfigureAwait(false);
 
+            // Thrown here because it can look temporary, but must not be repeated.
+            if (finalError is not null)
+                ExceptionDispatchInfo.Throw(finalError);
             return results;
         }
         finally
@@ -500,7 +505,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         }
     }
 
-    private async Task<(List<int> Failed, Exception? TempError)> RunGroupsAsync(
+    private async Task<(List<int> Failed, Exception? TempError, Exception? FinalError)> RunGroupsAsync(
         TopologySnapshot snap,
         TremulaRequest[] requests,
         int?[] slots,
@@ -523,7 +528,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                 for (int i = 0; i < kv.Value.Count; i++)
                     results[kv.Value[i]] = groupResult[i];
             }
-            else if (error is not null && IsTemporaryError(error))
+            else if (error is not null && CanRepeatAll(batch, error))
             {
                 temporary = error;
                 failed.AddRange(kv.Value);
@@ -550,7 +555,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                     for (int i = 0; i < outcome.Indices.Count; i++)
                         results[outcome.Indices[i]] = outcome.Result[i];
                 }
-                else if (outcome.Error is not null && IsTemporaryError(outcome.Error))
+                else if (outcome.Error is not null && CanRepeatAll(outcome.Indices.Select(idx => requests[idx]), outcome.Error))
                 {
                     temporary = outcome.Error;
                     failed.AddRange(outcome.Indices);
@@ -569,11 +574,8 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
                 snap.MarkWritten(slots[idx]!.Value, now);
         }
 
-        if (finalError is not null)
-            throw finalError;
-
         failed.Sort();
-        return (failed, temporary);
+        return (failed, temporary, finalError);
     }
 
     private Dictionary<TremulaNodeInfo, List<int>> GroupByTarget(
@@ -666,7 +668,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
         }
     }
 
-    private async Task RepeatUntilDoneAsync(Func<Task> action, CancellationToken ct, Func<Exception, bool>? canRepeat = null)
+    private async Task RepeatUntilDoneAsync(Func<Task> action, CancellationToken ct)
     {
         long? deadline = _writeTimeout.HasValue
             ? Environment.TickCount64 + (long)_writeTimeout.Value.TotalMilliseconds
@@ -683,7 +685,7 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
             }
             catch (Exception ex) when (IsTemporaryError(ex))
             {
-                if (_closed || ct.IsCancellationRequested || canRepeat?.Invoke(ex) == false || (deadline.HasValue && Environment.TickCount64 > deadline.Value))
+                if (_closed || ct.IsCancellationRequested || (deadline.HasValue && Environment.TickCount64 > deadline.Value))
                     throw;
             }
 
@@ -1023,7 +1025,14 @@ public sealed class TremulaClusterClient : TremulaOperations, IAsyncDisposable, 
     }
 
     /// <summary>
-    /// Rolling back a plugin twice leads back to where it was, so it must not happen again if it may have happened.
+    /// Whether requests that were sent together can be repeated after their own error, not that of other requests.
+    /// </summary>
+    private static bool CanRepeatAll(IEnumerable<TremulaRequest> requests, Exception error) =>
+        IsTemporaryError(error) && requests.All(request => CanRepeat(request, error));
+
+    /// <summary>
+    /// Rolling back a plugin twice leads back to where it was, so it must not be sent again if it may have been sent. After
+    /// <c>TRYAGAIN</c>, it isn't known either whether it has happened.
     /// </summary>
     private static bool CanRepeat(TremulaRequest request, Exception error) =>
         error is NotSentException ||

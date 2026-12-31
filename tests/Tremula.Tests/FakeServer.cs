@@ -22,11 +22,15 @@ internal sealed class FakeServer : IDisposable
     /// <summary>What happens to the next requests, except those for the topology.</summary>
     public ConcurrentQueue<Failure> Failures { get; } = new();
 
+    /// <summary>All nodes of the cluster, which have every other slot.</summary>
+    public FakeServer[] Nodes { get; set; }
+
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     public bool IsEmpty => _requests.IsEmpty;
 
     public FakeServer()
     {
+        Nodes = [this];
         _listener.Start();
         _ = AcceptAsync();
     }
@@ -102,19 +106,23 @@ internal sealed class FakeServer : IDisposable
         ["slot_count"] = 16L,
         ["default_depth"] = 1L,
         ["rules"] = new Dictionary<string, object?>(),
-        ["nodes"] = new Dictionary<string, object?>
-        {
-            ["n1"] = new Dictionary<string, object?> { ["name"] = "n1", ["host"] = "127.0.0.1", ["port"] = (long)Port },
-        },
+        ["nodes"] = Nodes.Select((node, i) => (Id: $"n{i}", node.Port)).ToDictionary(
+            node => node.Id,
+            object? (node) => new Dictionary<string, object?> { ["name"] = node.Id, ["host"] = "127.0.0.1", ["port"] = (long)node.Port }),
         ["slots"] = Enumerable.Range(0, 16)
-            .Select(object? (_) => new Dictionary<string, object?> { ["primary"] = "n1", ["in_sync"] = new List<object?>() })
+            .Select(object? (i) => new Dictionary<string, object?> { ["primary"] = $"n{i % Nodes.Length}", ["in_sync"] = new List<object?>() })
             .ToList(),
     };
+
+    public void Disconnect()
+    {
+        foreach (var connection in _connections)
+            connection.Dispose();
+    }
 
     public void Dispose()
     {
         _listener.Stop();
-        foreach (var connection in _connections)
-            connection.Dispose();
+        Disconnect();
     }
 }

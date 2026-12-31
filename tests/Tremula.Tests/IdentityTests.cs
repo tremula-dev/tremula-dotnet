@@ -194,6 +194,99 @@ public sealed class IdentityTests : IAsyncLifetime
         }
     }
 
+    /// <summary>The other node certainly hasn't got its request, but that says nothing about the roll back.</summary>
+    [Fact]
+    public async Task ARollBackIsNotRepeatedBecauseOfAnotherNode()
+    {
+        using var other = new FakeServer();
+        _server.Nodes = other.Nodes = [_server, other];
+        await using var two = await TremulaClusterClient.ConnectAsync("127.0.0.1", _server.Port);
+        string KeyOf(int node) => Enumerable.Range(0, 100).Select(i => $"k{i}").First(key => two.Router.SlotForPath(key) % 2 == node);
+        string here = KeyOf(0), there = KeyOf(1);
+        await two.PipelineAsync([new("get", here), new("get", there)]);
+        _server.Take();
+
+        // Whoever writes holds the connection up, so that the next request waits until it is closed.
+        using var value = new SlowCollection();
+        var writing = Task.Run(() => two.CallAsync("set", there, value));
+        Assert.True(value.Reached.Wait(5000));
+        _server.Failures.Enqueue(FakeServer.Failure.Disconnect);
+        // The path only decides where it goes.
+        var rollBack = new TremulaRequest("plugin.attach", here, opts: new Dictionary<string, object?> { ["former"] = true });
+        var pipeline = two.PipelineAsync([rollBack, new("get", there)]);
+        await Task.Delay(200);
+        other.Disconnect();
+        await Task.Delay(200);
+        value.Continue.Set();
+
+        await Assert.ThrowsAnyAsync<IOException>(() => pipeline);
+        await writing;
+        Assert.Single(_server.Take(), request => (string)request[0]! == "plugin.attach");
+    }
+
+    private sealed class SlowCollection : System.Collections.ICollection, IDisposable
+    {
+        public ManualResetEventSlim Reached { get; } = new();
+        public ManualResetEventSlim Continue { get; } = new();
+
+        public int Count
+        {
+            get
+            {
+                Reached.Set();
+                Continue.Wait(5000);
+                return 0;
+            }
+        }
+
+        public bool IsSynchronized => false;
+        public object SyncRoot => this;
+        public void CopyTo(Array array, int index) { }
+        public System.Collections.IEnumerator GetEnumerator() => Array.Empty<object>().GetEnumerator();
+
+        public void Dispose()
+        {
+            Reached.Dispose();
+            Continue.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task APipelineOfWhichSomethingWasSentDoesNotClaimOtherwise()
+    {
+        var error = await Assert.ThrowsAnyAsync<IOException>(() => _client.PipelineAsync(new ClosingList(_client)));
+        Assert.IsNotType<NotSentException>(error);
+        Assert.Equal(TremulaClient.MaxPipelineBatch, _server.Take().Count);
+        await Assert.ThrowsAsync<NotSentException>(() => _client.PipelineAsync([new("get", "a")]));
+    }
+
+    /// <summary>Closes the client once the first part of the pipeline was sent.</summary>
+    private sealed class ClosingList(TremulaClient client) : IReadOnlyList<TremulaRequest>
+    {
+        private bool _isSent;
+
+        public int Count
+        {
+            get
+            {
+                if (_isSent) client.Close();
+                return TremulaClient.MaxPipelineBatch + 1;
+            }
+        }
+
+        public TremulaRequest this[int index]
+        {
+            get
+            {
+                _isSent |= index == TremulaClient.MaxPipelineBatch - 1;
+                return new TremulaRequest("get", "a");
+            }
+        }
+
+        public IEnumerator<TremulaRequest> GetEnumerator() => throw new NotSupportedException();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => throw new NotSupportedException();
+    }
+
     [Fact]
     public async Task OnlyWhatIsGivenIsSent()
     {
