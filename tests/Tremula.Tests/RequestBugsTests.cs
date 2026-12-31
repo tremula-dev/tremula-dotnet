@@ -100,6 +100,25 @@ public sealed class RequestBugsTests : IAsyncLifetime
         await Assert.ThrowsAnyAsync<IOException>(() => first.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [Fact]
+    public async Task BloomAddTakesEachItemOfACollection()
+    {
+        async Task<object?> SentAsync(Func<Task<long>> add)
+        {
+            await Assert.ThrowsAsync<TremulaProtocolException>(add);
+            return _server.Take().Single()[2];
+        }
+        List<object?> numbers = [1L, 2L];
+        Assert.Equal(numbers, await SentAsync(() => _client.BloomAddAsync("a", new List<long> { 1, 2 })));
+        Assert.Equal(numbers, await SentAsync(() => _client.BloomAddAsync("a", new[] { 1, 2 })));
+        Assert.Equal(numbers, await SentAsync(() => _client.BloomAddAsync("a", numbers)));
+        Assert.Equal(new List<object?> { "xy" }, await SentAsync(() => _client.BloomAddAsync("a", "xy")));
+        Assert.Equal(new List<object?> { 1L }, await SentAsync(() => _client.BloomAddAsync("a", 1)));
+        Assert.Equal(new List<object?> { "xy"u8.ToArray() }, await SentAsync(() => _client.BloomAddAsync("a", "xy"u8.ToArray())));
+        var map = new Dictionary<string, object?> { ["x"] = 1L };
+        Assert.Equal(new List<object?> { map }, await SentAsync(() => _client.BloomAddAsync("a", map)));
+    }
+
     /// <summary>The fake server replies with its value.</summary>
     private static TremulaRequest Echo(string value) => new("plugin.attach", value: value);
 

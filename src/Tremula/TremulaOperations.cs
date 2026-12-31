@@ -418,8 +418,14 @@ public abstract class TremulaOperations
         return ExpectList(await CallAsync("stream.group.pending", path, opts: opts, ct: ct).ConfigureAwait(false), "stream.group.pending");
     }
 
+    /// <summary>
+    /// Adds an item, or each item of a collection: one of value types, such as <c>List&lt;long&gt;</c>, isn't an
+    /// <c>IEnumerable&lt;object?&gt;</c>, and gets here. Text, bytes and maps are single items.
+    /// </summary>
     public Task<long> BloomAddAsync(string path, object? item, long? capacity = null, double? errorRate = null, string? consistency = null, CancellationToken ct = default) =>
-        BloomAddAsync(path, new[] { item }, capacity, errorRate, consistency, ct);
+        BloomAddAsync(path, item is System.Collections.IEnumerable items and not (string or byte[] or System.Collections.IDictionary or IDictionary<string, object?> or IReadOnlyDictionary<string, object?>)
+            ? items.Cast<object?>()
+            : new[] { item }, capacity, errorRate, consistency, ct);
 
     public async Task<long> BloomAddAsync(string path, IEnumerable<object?> items, long? capacity = null, double? errorRate = null, string? consistency = null, CancellationToken ct = default)
     {
